@@ -1,0 +1,15 @@
+{
+  "description": "Servidor autoritativo multiplayer do Ocean Odyssey (Node.js, zero dependências)",
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "UNLICENSED",
+  "main": "server.js",
+  "name": "ocean-odyssey-server",
+  "private": true,
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/server.test.js"
+  },
+  "version": "15.10.1"
+}

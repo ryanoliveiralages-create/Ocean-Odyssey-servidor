@@ -1,0 +1,16 @@
+# Blueprint do Render (opcional — dá para criar o Web Service na mão também).
+# No Render: New > Blueprint > aponte para o repositório com esta pasta.
+services:
+  - type: web
+    name: ocean-odyssey-server
+    runtime: node
+    plan: free
+    buildCommand: ""
+    startCommand: npm start
+    healthCheckPath: /
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      # Origem do jogo publicado (troque se o endereço do jogo mudar).
+      - key: ALLOWED_ORIGINS
+        value: "https://ryanoliveiralages-create.github.io"
