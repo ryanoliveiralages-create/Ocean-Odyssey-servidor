@@ -1,18 +1,25 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v15.10.1)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v16.0.0)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
- * Aurora Borealis, eventos oceânicos, redemoinho de Vertigo e meta coletiva.
+ * Aurora Borealis, eventos oceânicos, redemoinho de Vertigo, Bolsa
+ * Fantasma (agenda determinística idêntica à do cliente) e meta coletiva.
+ * Também impõe o filtro de chat/nomes, valida a captura da Serpente Anciã
+ * (só na janela da Bolsa), avisa a morte neon e escrow-a as trocas entre
+ * jogadores (varas NUNCA são negociáveis — imposto aqui, no servidor).
  * Presença/estado dos jogadores é retransmitida com validação (clamp,
- * rate limit, seq, anti-salto). Save/inventário continuam no cliente.
+ * rate limit, seq, anti-salto). Save/inventário continuam no cliente:
+ * o servidor NÃO prova posse de itens (sem prova criptográfica); o escrow
+ * é um protocolo de mensagens atômico (ofertas guardadas, confirmações na
+ * mesma versão, commit idempotente + auditoria), não um cofre de itens.
  *
  * Protocolo completo documentado no README.md.
  */
 const http = require('http');
 const crypto = require('crypto');
-const VERSION = '15.10.1';
+const VERSION = '16.0.0';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -46,6 +53,15 @@ const CFG = {
   // Botão de teste (redemoinho/evento): recusado por padrão; só com
   // OO_ALLOW_TEST_EVENTS=1 (desenvolvimento) o servidor cria a pedido.
   allowTestEvents: process.env.OO_ALLOW_TEST_EVENTS === '1',
+  // Bolsa Fantasma: padrão = agenda real do cliente (ciclo 30min alinhado
+  // ao epoch, ativa nos primeiros 10min). Os overrides existem SÓ p/ testes
+  // automatizados — em produção NÃO defina, senão o servidor diverge do
+  // cliente solo/broker (que usa sempre 30/10).
+  ghostBagCycleSec: envNum('OO_GHOSTBAG_CYCLE_SEC', 1800),
+  ghostBagActiveSec: envNum('OO_GHOSTBAG_ACTIVE_SEC', 600),
+  tradeReqTimeoutSec: envNum('OO_TRADE_REQ_TIMEOUT_SEC', 60),
+  tradeTimeoutSec: envNum('OO_TRADE_TIMEOUT_SEC', 180),
+  tradeCommitKeepSec: envNum('OO_TRADE_COMMIT_KEEP_SEC', 600),
   requireOrigin: process.env.OO_REQUIRE_ORIGIN === '1',
 };
 // Origens (Origin do navegador) permitidas no handshake WebSocket.
@@ -145,6 +161,71 @@ function loadAnchors() {
 }
 const ANCHORS = loadAnchors();
 
+// ------------------------------------------------------- Bolsa Fantasma
+// Réplica EXATA da agenda determinística do cliente (ghostBagScheduleAt em
+// work.html): ciclo de 30min alinhado ao epoch, ativa nos primeiros 10min,
+// câmara = hash do ciclo entre as permitidas — nunca a sala do meio (1),
+// nunca a mini cidade do Oráculo (3), nunca o spawn/plataforma (21). A poça
+// neon é um círculo dentro da câmara, deslocado do centro e do lado oposto
+// da Bolsa de Ar quando a câmara tem uma. Câmaras/Bolsas de Ar copiadas do
+// VERTIGO_MAP do cliente (24 câmaras) — se o mapa mudar lá, mudar aqui.
+// Solo/broker calculam o mesmo resultado sem servidor; conectado, este
+// campo (ghostBag no world) é a autoridade e o cliente adota o servidor.
+const VERTIGO_CHAMBERS = [
+  { x: 0, y: 530, r: 405 }, { x: 0, y: -412, r: 356 },
+  { x: -1001, y: -648, r: 389 }, { x: 1030, y: -589, r: 397 },
+  { x: -1590, y: 559, r: 373 }, { x: 1531, y: 648, r: 381 },
+  { x: 0, y: -1649, r: 437 }, { x: -1060, y: -1826, r: 340 },
+  { x: 1060, y: -1797, r: 348 }, { x: -2550, y: 1050, r: 330 },
+  { x: -2750, y: -350, r: 350 }, { x: -2250, y: -1650, r: 340 },
+  { x: -1250, y: -2650, r: 360 }, { x: 350, y: -2850, r: 380 },
+  { x: 1750, y: -2450, r: 350 }, { x: 2700, y: -1150, r: 360 },
+  { x: 2550, y: 650, r: 340 }, { x: 1650, y: 1650, r: 360 },
+  { x: 150, y: 2250, r: 380 }, { x: -1450, y: 1900, r: 350 },
+  { x: 3000, y: 2050, r: 320 }, { x: -3100, y: 2050, r: 310 },
+  { x: -300, y: -3400, r: 340 }, { x: 3150, y: 2850, r: 300 },
+];
+const VERTIGO_AIR_POCKETS = [
+  { id: 'ap_central', x: -3100, y: 2050, rockR: 54 },
+  { id: 'ap_oracle', x: 1045, y: -633, rockR: 185 },
+  { id: 'ap_heart', x: 0, y: -1693, rockR: 66 },
+];
+const GHOST_BAG_EXCLUDED = [1, 3, 21];   // meio, mini cidade, spawn
+function ghostBagScheduleAt(nowMs) {
+  const cycleMs = Math.max(1000, CFG.ghostBagCycleSec * 1000);
+  const activeMs = Math.min(cycleMs, Math.max(0, CFG.ghostBagActiveSec * 1000));
+  const cycle = Math.floor(nowMs / cycleMs);
+  const startsAt = cycle * cycleMs;
+  const endsAt = startsAt + activeMs;
+  const active = nowMs >= startsAt && nowMs < endsAt;
+  let h = (cycle ^ 0x9e3779b9) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b) >>> 0;
+  h = Math.imul(h ^ (h >>> 16), 0x45d9f3b) >>> 0;
+  h = (h ^ (h >>> 16)) >>> 0;
+  const allowed = VERTIGO_CHAMBERS.map((ch, i) => i)
+    .filter(i => !GHOST_BAG_EXCLUDED.includes(i));
+  const chamber = allowed[h % allowed.length];
+  const ch = VERTIGO_CHAMBERS[chamber];
+  const r = Math.max(105, Math.min(130, Math.round(ch.r * 0.34)));
+  let ang = ((h >>> 8) % 628) / 100;
+  let dist = ch.r * 0.38;
+  const pocket = VERTIGO_AIR_POCKETS.find(ap =>
+    Math.hypot(ap.x - ch.x, ap.y - ch.y) < ch.r);
+  if (pocket) {
+    const away = Math.atan2(ch.y - pocket.y, ch.x - pocket.x);
+    ang = away + (((h >>> 16) % 209) - 104) / 100;
+    dist = Math.max(dist, pocket.rockR * 1.07 + r + 8);
+  }
+  dist = Math.min(dist, ch.r * 0.82 - r);
+  return {
+    active, cycle, chamber, startsAt, endsAt,
+    x: Math.round(ch.x + Math.cos(ang) * dist),
+    y: Math.round(ch.y + Math.sin(ang) * dist),
+    r,
+    nextAt: startsAt + cycleMs,   // início do próximo ciclo/janela
+  };
+}
+
 // ------------------------------------------------------------------ utils
 const now = () => Date.now();
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -159,17 +240,120 @@ const ID_STR_RE = /^[A-Za-z0-9_-]*$/;
 function cleanIdStr(v, max) {
   return typeof v === 'string' && v.length <= max && ID_STR_RE.test(v) ? v : null;
 }
+
+// ------------------------------------------------------- filtro chat/nomes
+// Lista PT+EN (palavrões, insultos, termos sexuais e discriminatórios) com
+// normalização anti-bypass: acentos removidos, leetspeak (0/1/3/4/5/7/@/$),
+// letras repetidas colapsadas e separadores (espaços/símbolos entre letras)
+// ignorados na checagem "juntada". Palavras comuns que CONTÊM um termo
+// banido como substring (computador, escuta, disputa, reputação, canal,
+// análise, peacock...) estão na whitelist e nunca bloqueiam. Termos curtos
+// (cu, ass, fag...) só casam como palavra inteira, nunca como substring.
+// Limite honesto: filtro por lista nunca pega tudo nem é infalível — ele
+// barra o óbvio e as variantes comuns; não substitui moderação humana.
+const FILTER_WHITELIST = new Set([
+  'computador', 'computadores', 'escuta', 'escutar', 'escutando', 'disputa',
+  'disputar', 'disputando', 'reputacao', 'canal', 'canais', 'analise',
+  'analisar', 'analisando', 'banal', 'peacock', 'scunthorpe', 'class',
+  'classe', 'classic', 'classico', 'passar', 'passando', 'massa', 'cucumber',
+  'assassino', 'assassinato', 'coco', 'pau', 'rola', 'piranha', 'pelada',
+  'galinha', 'macaco', 'burro', 'chupar', 'oral', 'canaleta',
+  'canaletas', 'sexualidade',
+]);
+const FILTER_WORDS = [
+  // PT — palavrões/sexuais
+  'puta', 'putaria', 'caralho', 'porra', 'merda', 'bosta', 'foda', 'foder',
+  'fodase', 'buceta', 'boceta', 'xoxota', 'xana', 'pica', 'piroca', 'cuzao',
+  'cuzinho', 'arrombado', 'arrombada', 'desgraca', 'desgracado', 'desgracada',
+  'vagabunda', 'cadela', 'cachorra', 'safado', 'safada', 'tarado', 'tarada',
+  'punheta', 'siririca', 'tesao', 'erecao', 'ejacular', 'esperma', 'semen',
+  'orgasmo', 'vibrador', 'dildo', 'nudes', 'sexo', 'sexual', 'transar',
+  'transando', 'gozar', 'masturbar', 'masturbacao', 'pornografia', 'porno',
+  'hentai', 'pedofilo', 'pedofilia', 'estuprador', 'estupro', 'mijar',
+  'cagar', 'cagao', 'escroto', 'escrota',
+  // PT — insultos/discriminatórios
+  'viado', 'viada', 'bicha', 'traveco', 'sapatao', 'baitola', 'boiola',
+  'corno', 'corna', 'chifrudo', 'otario', 'idiota', 'imbecil', 'retardado',
+  'retardada', 'mongoloide', 'estupido', 'estupida', 'babaca', 'trouxa',
+  'canalha', 'cretino', 'cretina', 'tapado', 'tapada', 'nojento', 'nojenta',
+  'crioulo', 'nazista', 'suicidio', 'suicida',
+  // EN
+  'fuck', 'fucking', 'fucker', 'motherfucker', 'shit', 'bullshit', 'asshole',
+  'bitch', 'whore', 'slut', 'cunt', 'bastard', 'dick', 'cock', 'pussy',
+  'penis', 'vagina', 'porn', 'blowjob', 'handjob', 'boobs', 'tits', 'cum',
+  'jizz', 'wank', 'wanker', 'prick', 'douchebag', 'jackass', 'dumbass',
+  'piss', 'anal', 'nigger', 'nigga', 'faggot', 'retard', 'retarded', 'kike',
+  'spic', 'chink', 'wetback', 'tranny', 'dyke', 'nude',
+];
+// Só palavra inteira (curtos demais p/ substring sem falso positivo).
+const FILTER_EXACT_ONLY = new Set(['cu', 'ass', 'fag', 'pauzinho']);
+const LEET_MAP = { '0': 'o', '1': 'i', '3': 'e', '4': 'a', '5': 's', '7': 't',
+                   '@': 'a', '$': 's', '!': 'i', '|': 'i', '+': 't', '€': 'e' };
+function normalizeForFilter(text) {
+  return String(text || '').toLowerCase()
+    .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .split('').map(ch => LEET_MAP[ch] || ch).join('');
+}
+const collapseRepeats = w => w.replace(/(.)\1+/g, '$1');
+const FILTER_SET = new Set(FILTER_WORDS.map(collapseRepeats));
+const FILTER_SUBSTR = [...FILTER_SET].filter(w => w.length >= 4);
+function isFilteredText(text) {
+  const norm = normalizeForFilter(text);
+  const tokens = norm.split(/[^a-z]+/).filter(Boolean);
+  for (const tok of tokens) {
+    if (FILTER_WHITELIST.has(tok)) continue;
+    const collapsed = collapseRepeats(tok);
+    const singular = collapsed.endsWith('s') ? collapsed.slice(0, -1) : collapsed;
+    if (FILTER_SET.has(collapsed) || FILTER_SET.has(singular) ||
+        FILTER_EXACT_ONLY.has(collapsed) || FILTER_EXACT_ONLY.has(singular)) return true;
+    // composto colado (filhodaputa, putamaster): substring de termo >= 4
+    for (const bad of FILTER_SUBSTR) if (collapsed.includes(bad)) return true;
+  }
+  // separadores entre letras (p u t a, p.u.t.a, p-u-t-a): junta tudo,
+  // removendo antes as palavras da whitelist p/ não criar falso positivo
+  // (computador contém "puta"; escuta/disputa/reputacao idem).
+  let joined = tokens.join('');
+  for (const ok of FILTER_WHITELIST) {
+    if (ok.length >= 4 && joined.includes(ok)) joined = joined.split(ok).join('');
+  }
+  const joinedCollapsed = collapseRepeats(joined);
+  for (const bad of FILTER_SUBSTR) if (joinedCollapsed.includes(bad)) return true;
+  return false;
+}
+
 // Aparência: só valores no formato que o cliente usa (cor #rrggbb + ids).
 // Campo ausente/inválido NÃO inventa equipamento: mantém o anterior (ou ''
 // = ausente, e quem renderiza decide o padrão visual).
+// v16: campos curtos novos da presença do cliente — g (gênero), fc (rosto),
+// om (modelo da roupa), pm (calça), pc (cor da calça #rrggbb), bm (calçado),
+// ac (acessório). Whitelists = APPEARANCE_OPTS do cliente. Ausente/inválido
+// mantém o anterior (cliente antigo continua funcionando, sem inventar).
+const APPEARANCE_WHITELISTS = {
+  g: new Set(['neutro', 'masc', 'fem']),
+  fc: new Set(['padrao', 'alegre', 'serio', 'determinado', 'sonolento', 'sardas']),
+  om: new Set(['explorador', 'jaqueta', 'camiseta', 'casaco', 'mergulhador_civil']),
+  pm: new Set(['classica', 'cargo', 'bermuda', 'mergulho']),
+  bm: new Set(['bota', 'tenis', 'sandalia', 'galocha']),
+  ac: new Set(['nenhum', 'oculos', 'brinco', 'cachecol', 'luvas', 'colar']),
+};
 function cleanAppearance(a, prev) {
-  const out = prev ? { ...prev } : { o: '', sk: '', ha: '', ht: '', hs: '' };
+  const out = prev ? { ...prev }
+    : { o: '', sk: '', ha: '', ht: '', hs: '', g: '', fc: '', om: '', pm: '', pc: '', bm: '', ac: '' };
+  for (const k of ['g', 'fc', 'om', 'pm', 'pc', 'bm', 'ac']) {
+    if (out[k] === undefined) out[k] = '';   // snapshot antigo sem os campos
+  }
   if (a && typeof a === 'object' && !Array.isArray(a)) {
     if (typeof a.o === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.o)) out.o = a.o;
     else if (a.o === '') out.o = '';
+    if (typeof a.pc === 'string' && /^#[0-9a-fA-F]{6}$/.test(a.pc)) out.pc = a.pc;
+    else if (a.pc === '') out.pc = '';
     for (const k of ['sk', 'ha', 'ht', 'hs']) {
       const v = cleanIdStr(a[k], 32);
       if (v !== null) out[k] = v;
+    }
+    for (const k of Object.keys(APPEARANCE_WHITELISTS)) {
+      if (typeof a[k] === 'string' && APPEARANCE_WHITELISTS[k].has(a[k])) out[k] = a[k];
+      else if (a[k] === '') out[k] = '';
     }
   }
   return out;
@@ -403,6 +587,10 @@ class Room {
     this.seenEvents = new Set();       // `${pid}:${eid}` (dedupe)
     this.seenOrder = [];
     this.emptySince = null;
+    this.trades = new Map();       // tid -> troca escrow (pending/active/committed/aborted)
+    this.tradeAudit = [];          // commits p/ auditoria em memória (teto 500)
+    const gb0 = ghostBagScheduleAt(now());
+    this.ghostBagKey = gb0.cycle + ':' + (gb0.active ? 1 : 0);
     this.nextWorldBroadcastAt = now() + CFG.worldBroadcastSec * 1000;
     this.lastTickAt = now();
   }
@@ -446,6 +634,9 @@ class Room {
       whirlpool: wp.active ? { active: true, x: wp.x, y: wp.y, radius: wp.radius,
                                 startedAt: wp.startedAt, endsAt: wp.endsAt, nextAt: null } : null,
       whirlpoolNextAt: wp.active ? null : wp.nextAt,
+      // Bolsa Fantasma (autoridade): mesma agenda determinística do cliente;
+      // presente no welcome e em todo world, ativa ou não.
+      ghostBag: ghostBagScheduleAt(now()),
       goal: this.goalSnapshot(1),
     };
   }
@@ -599,6 +790,34 @@ function tickRoom(room, t) {
   } else if (!wp.active && wp.nextAt && t >= wp.nextAt) {
     startWhirlpool(room, t);
   }
+  // Bolsa Fantasma: transição ativa/inativa (ou troca de ciclo) avisa já,
+  // sem esperar o world periódico de 2s.
+  const gb = ghostBagScheduleAt(t);
+  const gbKey = gb.cycle + ':' + (gb.active ? 1 : 0);
+  if (gbKey !== room.ghostBagKey) {
+    room.ghostBagKey = gbKey;
+    if (room.players.size > 0) room.broadcastWorld();
+  }
+  // Morte neon (validação do servidor): jogador em Vertigo dentro da poça
+  // ativa por >1,5s seguidos recebe neon-death — 1x por entrada na poça
+  // (sair da poça rearma). O cliente já mata local na hora; isto é a
+  // confirmação da autoridade p/ quem o cliente não matou (ex.: dessync).
+  for (const p of room.players.values()) {
+    const inside = gb.active && p.vertigo === 1 && p.hasState && !p.stale &&
+      Math.hypot(p.x - gb.x, p.y - gb.y) < gb.r;
+    if (!inside) { p.neonSince = 0; p.neonSent = false; continue; }
+    if (!p.neonSince) p.neonSince = t;
+    else if (!p.neonSent && t - p.neonSince > 1500) {
+      p.neonSent = true;
+      if (p.conn && !p.conn.closed) {
+        p.conn.send({ t: 'event', kind: 'neon-death',
+                      eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+                      from: 'server', serverTs: t,
+                      ghostBag: { cycle: gb.cycle, chamber: gb.chamber } });
+      }
+    }
+  }
+  tickTrades(room, t);   // timeouts de troca + limpeza de registros velhos
   // grace expirado -> saída de verdade
   for (const p of [...room.players.values()]) {
     if (p.stale && p.graceUntil && t >= p.graceUntil) removePlayer(room, p, true);
@@ -623,7 +842,8 @@ function tickRoom(room, t) {
 //   identidade: pid, sessionId, cid, name, level (null se ausente)
 //   posição:    x, y (null até o 1º state; hasState diz se já houve), vx, vy,
 //               dir, state, vertigo 0/1, inBoat 0/1, angle, boatSpeed, teleport 0/1
-//   visual:     appearance {o,sk,ha,ht,hs}, rod, lastRod, rodState,
+//   visual:     appearance {o,sk,ha,ht,hs,g,fc,om,pm,pc,bm,ac}, lantern/lt,
+ //               rod, lastRod, rodState,
 //               bobber [x,y]|null, boat, moving 0/1, diving 0/1,
 //               suit (''|cold|thermal|omni), mask/tank (1..9|null)
 //   sessão:     seq, stale, presence ('online'|'reconnecting'), graceUntil,
@@ -633,6 +853,7 @@ function playerSnapshot(p) {
     pid: p.pid, sessionId: p.sessionId, cid: p.cid, name: p.name, level: p.level,
     appearance: { ...p.appearance },
     rod: p.rod, lastRod: p.lastRod, boat: p.boat,
+    lantern: p.lantern, lt: p.lantern,   // lt = nome curto da presença do cliente
     x: p.hasState ? p.x : null, y: p.hasState ? p.y : null,
     vx: p.vx, vy: p.vy, dir: p.dir, state: p.state,
     vertigo: p.vertigo, inBoat: p.inBoat, angle: p.angle, boatSpeed: p.boatSpeed,
@@ -652,7 +873,22 @@ const SUITS = new Set(['cold', 'thermal', 'omni']);
 // Campos de identidade/equipamento presentes no hello E no state.
 // Ausente ou inválido mantém o valor atual (nunca inventa); '' explícito limpa.
 function applyIdentityFields(p, msg) {
-  if (typeof msg.name === 'string' && msg.name.trim()) p.name = cleanStr(msg.name, 24, p.name);
+  if (typeof msg.name === 'string' && msg.name.trim()) {
+    const wanted = cleanStr(msg.name, 24, p.name);
+    if (isFilteredText(wanted)) {
+      // nome barrado pelo filtro: vira 'Pescador' p/ todo mundo e o dono é
+      // avisado (name-filtered) 1x por nome tentado — state repete o nome
+      // toda hora e não pode virar spam de erro.
+      p.name = 'Pescador';
+      if (p.filteredName !== wanted) {
+        p.filteredName = wanted;
+        p.nameErrorPending = true;
+      }
+    } else {
+      p.name = wanted;
+      p.filteredName = null;
+    }
+  }
   const lv = cleanLevel(msg.level); if (lv !== null) p.level = lv;
   if (msg.appearance) p.appearance = cleanAppearance(msg.appearance, p.appearance);
   const rod = cleanIdStr(msg.rod, 32); if (rod !== null) p.rod = rod;
@@ -662,6 +898,18 @@ function applyIdentityFields(p, msg) {
   if (typeof msg.suit === 'string') p.suit = SUITS.has(msg.suit) ? msg.suit : '';
   const mk = cleanGear(msg.mask); if (mk !== null) p.mask = mk;
   const tk = cleanGear(msg.tank); if (tk !== null) p.tank = tk;
+  // lamparina segurada em Vertigo: cliente manda `lantern` no state (e `lt`
+  // na presença broker); aceita os dois, id validado (lamp_*), '' limpa.
+  const ltRaw = msg.lantern !== undefined ? msg.lantern : msg.lt;
+  const lt = cleanIdStr(ltRaw, 32);
+  if (lt !== null) p.lantern = lt;
+}
+// Entrega o aviso de nome filtrado quando há conexão (hello/state).
+function flushNameError(conn, p) {
+  if (!p.nameErrorPending || !conn || conn.closed) return;
+  p.nameErrorPending = false;
+  conn.sendError('name-filtered',
+    'Esse nome não é permitido aqui; você aparece como "Pescador" até trocar o nome.');
 }
 function newPlayer(pid, msg, conn) {
   const p = {
@@ -670,7 +918,9 @@ function newPlayer(pid, msg, conn) {
     cid: conn ? conn.cid : '',
     name: '', level: null,
     appearance: cleanAppearance(null),
-    rod: '', lastRod: '', boat: null,
+    rod: '', lastRod: '', boat: null, lantern: '',
+    filteredName: null, nameErrorPending: false,
+    neonSince: 0, neonSent: false,
     x: 0, y: 0, vx: 0, vy: 0, dir: '', state: '',
     vertigo: 0, inBoat: 0, angle: 0, boatSpeed: 0, rodState: '', bobber: null,
     moving: 0, diving: 0, teleport: 0, suit: '', mask: null, tank: null,
@@ -678,13 +928,14 @@ function newPlayer(pid, msg, conn) {
     stale: false, graceUntil: null, conn: null,
     joinedAt: now(), lastSeen: now(),
     takeoverStamps: [],
-    rate: { state: [], chat: [], event: [], aurora: [], test: [] },
+    rate: { state: [], chat: [], event: [], aurora: [], test: [], tradeReq: [] },
   };
   applyIdentityFields(p, msg);
   return p;
 }
 function removePlayer(room, p, announce) {
   if (!room.players.has(p.pid)) return;
+  abortTradeOf(room, p.pid, 'disconnect');   // troca não sobrevive à saída
   room.players.delete(p.pid);
   if (p.conn) { p.conn.player = null; p.conn.room = null; }
   p.conn = null;
@@ -697,6 +948,7 @@ function onConnClosed(conn) {
   if (!p || !room || conn.replaced) return;      // socket antigo substituído: ignora
   if (p.conn !== conn) return;
   p.conn = null;
+  abortTradeOf(room, p.pid, 'disconnect');        // troca cancela na queda
   p.stale = true;                                 // grace: continua na lista, sem player-leave
   p.graceUntil = now() + CFG.graceSec * 1000;
   room.broadcast({ t: 'player-state', player: playerSnapshot(p), serverTs: now() });
@@ -759,6 +1011,7 @@ function handleHello(conn, msg) {
     existing.lastSeen = t;
     conn.player = existing; conn.room = room;
     sendWelcome(conn);
+    flushNameError(conn, existing);
     room.broadcast({ t: 'player-state', player: playerSnapshot(existing), serverTs: t }, pid);
     console.log(`[sala ${roomId}] ${pid} reconectou`);
     return;
@@ -771,6 +1024,7 @@ function handleHello(conn, msg) {
   room.players.set(pid, p);
   conn.player = p; conn.room = room;
   sendWelcome(conn);
+  flushNameError(conn, p);
   room.broadcast({ t: 'player-join', player: playerSnapshot(p) }, pid);
   console.log(`[sala ${roomId}] ${pid} entrou (${room.players.size} na sala)`);
 }
@@ -848,6 +1102,7 @@ function handleState(conn, msg) {
   p.lastStateAt = t;
   p.lastSeen = t;
   room.broadcast({ t: 'player-state', player: playerSnapshot(p), serverTs: t }, p.pid);
+  flushNameError(conn, p);
 }
 
 function handleChat(conn, msg) {
@@ -858,10 +1113,338 @@ function handleChat(conn, msg) {
   if (!rateOk(p.rate.chat, 3, 3000, t)) {
     return conn.sendError('rate-limited', 'Chat: no máximo 3 mensagens a cada 3 segundos.');
   }
+  if (isFilteredText(text)) {
+    // barrada pelo filtro: NÃO retransmite; só o remetente recebe o aviso.
+    return conn.sendError('chat-filtered',
+      'Mensagem bloqueada pelo filtro de linguagem da sala.');
+  }
   const mid = typeof msg.mid === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(msg.mid)
     ? msg.mid : 'm-' + crypto.randomBytes(6).toString('hex');
   // Eco para TODOS, inclusive o remetente (confirmação; deduplique por mid).
   room.broadcast({ t: 'chat', from: p.pid, sessionId: p.sessionId, name: p.name, text, mid, serverTs: t });
+}
+
+
+// ------------------------------------------------------- trocas (escrow)
+// Protocolo de troca com o SERVIDOR guardando o estado (escrow de mensagens):
+//   trade-req (to, tid)      cria pending (60s); entregue ao destinatário
+//   trade-accept             destinatário aceita -> active (180s), trade-state p/ os dois
+//   trade-decline            destinatário recusa pending -> trade-abort
+//   trade-offer (items)      oferta validada guardada, version++, confirmações
+//                            dos DOIS zeradas, trade-state p/ os dois
+//   trade-confirm (version)  confirma a versão atual; os dois na mesma
+//                            versão -> commit atômico (trade-commit p/ cada
+//                            um com give/get invertidos, commitId estável)
+//   trade-cancel             qualquer lado cancela -> trade-abort
+// Desconexão/saída/timeout abortam. Uma troca (pending/active) por jogador.
+// VARAS NUNCA são negociáveis: kind 'rod' (ou desconhecido) rejeita a oferta
+// inteira aqui no servidor, não importa o que o cliente mostre.
+// Limite honesto: save/inventário vivem no cliente, então o servidor valida
+// FORMATO/limites e garante atomicidade/idempotência/auditoria das
+// mensagens — ele não prova criptograficamente que o jogador possui o item.
+// Quem aplica remoção/adição no inventário é o cliente, só no trade-commit
+// (e deve deduplicar pelo commitId).
+const TRADE_KINDS = new Set(['fish', 'material', 'lantern', 'potion', 'bait', 'treasureMap']);
+const TRADE_MAX_ITEMS = 8;
+function sanitizeTradeItems(rawItems) {
+  // retorna {items} saneados ou {error: code, message}
+  if (!Array.isArray(rawItems)) {
+    return { error: 'invalid-event', message: 'trade-offer: items deve ser uma lista.' };
+  }
+  if (rawItems.length > TRADE_MAX_ITEMS) {
+    return { error: 'invalid-event', message: `trade-offer: no máximo ${TRADE_MAX_ITEMS} itens por oferta.` };
+  }
+  const items = [];
+  const seenUids = new Set();
+  const stackAt = new Map();   // kind:id -> item empilhável (material/poção/isca)
+  for (const raw of rawItems) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return { error: 'invalid-event', message: 'trade-offer: item inválido.' };
+    }
+    const kind = typeof raw.kind === 'string' ? raw.kind : '';
+    if (!TRADE_KINDS.has(kind)) {
+      // inclui kind 'rod': vara nunca entra em troca (imposto no servidor)
+      return { error: 'trade-item-forbidden',
+               message: `Item do tipo '${kind || '(sem kind)'}' não é negociável. Varas nunca podem ser trocadas.` };
+    }
+    const id = cleanIdStr(raw.id, 48);
+    if (!id) return { error: 'invalid-event', message: 'trade-offer: item sem id válido.' };
+    let uid = null;
+    if (raw.uid !== undefined && raw.uid !== null && raw.uid !== '') {
+      if (typeof raw.uid !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(raw.uid)) {
+        return { error: 'invalid-event', message: 'trade-offer: uid inválido.' };
+      }
+      uid = raw.uid;
+      if (seenUids.has(uid)) {
+        return { error: 'invalid-event', message: 'trade-offer: mesmo item (uid) duas vezes na oferta.' };
+      }
+      seenUids.add(uid);
+    }
+    const dataIn = (raw.data && typeof raw.data === 'object' && !Array.isArray(raw.data))
+      ? raw.data : {};
+    const stackable = kind === 'material' || kind === 'potion' || kind === 'bait';
+    let qty = 1;
+    if (stackable) {
+      qty = Number(raw.qty === undefined ? 1 : raw.qty);
+      if (!Number.isInteger(qty) || qty < 1 || qty > 999) {
+        return { error: 'invalid-event', message: 'trade-offer: qty deve ser inteiro de 1 a 999.' };
+      }
+    }
+    const item = { kind, id, qty };
+    if (uid) item.uid = uid;
+    if (kind === 'fish') {
+      const fishId = cleanIdStr(dataIn.fishId, 48) || id;
+      const name = cleanStr(typeof dataIn.name === 'string' ? dataIn.name : '', 80, '');
+      const rarity = cleanIdStr(dataIn.rarity, 32) || '';
+      const mutation = cleanStr(typeof dataIn.mutation === 'string' ? dataIn.mutation : '', 48, '');
+      const weight = Number(dataIn.weight);
+      const value = Number(dataIn.value);
+      item.data = { fishId, name, rarity, mutation,
+        weight: Number.isFinite(weight) ? Math.round(clamp(weight, 0, 100000) * 10) / 10 : 0,
+        value: Number.isFinite(value) ? Math.round(clamp(value, 0, 100000000)) : 0 };
+      if (uid) item.data.uid = uid;
+      // label regenerado dos dados saneados (nunca o texto livre do cliente)
+      item.label = ((mutation ? mutation + ' ' : '') + (name || fishId) +
+        (item.data.weight ? ' ' + item.data.weight + 'kg' : '')).slice(0, 120);
+    } else if (kind === 'lantern') {
+      if (!/^lamp_[a-z0-9_]{1,40}$/.test(id)) {
+        return { error: 'invalid-event', message: 'trade-offer: lamparina inválida.' };
+      }
+      item.label = cleanLabel(raw.label, id);
+    } else if (kind === 'treasureMap') {
+      const tierRaw = dataIn.tier !== undefined ? dataIn.tier : raw.tier;
+      const tier = Math.floor(Number(tierRaw));
+      if (!Number.isInteger(tier) || tier < 1 || tier > 5) {
+        return { error: 'invalid-event', message: 'trade-offer: mapa do tesouro precisa de tier 1-5.' };
+      }
+      item.data = { tier };
+      item.label = 'Mapa do Tesouro Nv' + tier;
+    } else {
+      item.label = cleanLabel(raw.label, id);
+    }
+    if (stackable) {
+      const key = kind + ':' + id;
+      const prev = stackAt.get(key);
+      if (prev) {
+        prev.qty += qty;
+        if (prev.qty > 999) {
+          return { error: 'invalid-event', message: 'trade-offer: qty total acima de 999.' };
+        }
+        continue;
+      }
+      stackAt.set(key, item);
+    }
+    items.push(item);
+  }
+  return { items };
+}
+function cleanLabel(label, fallback) {
+  const s = cleanStr(typeof label === 'string' ? label : '', 80, '');
+  return (s && !isFilteredText(s)) ? s : fallback;
+}
+function tradeOfPid(room, pid) {
+  for (const tr of room.trades.values()) {
+    if ((tr.status === 'pending' || tr.status === 'active') &&
+        (tr.a === pid || tr.b === pid)) return tr;
+  }
+  return null;
+}
+function sendToPid(room, pid, obj) {
+  const pl = room.players.get(pid);
+  if (pl && pl.conn && !pl.conn.closed) pl.conn.send(obj);
+}
+function tradeStateMsg(tr, forPid) {
+  return { t: 'event', kind: 'trade-state',
+           eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+           from: 'server', serverTs: now(), tid: tr.tid, status: tr.status,
+           a: tr.a, b: tr.b, peer: forPid === tr.a ? tr.b : tr.a,
+           offers: { [tr.a]: tr.offers[tr.a], [tr.b]: tr.offers[tr.b] },
+           confirmed: { [tr.a]: !!tr.confirmed[tr.a], [tr.b]: !!tr.confirmed[tr.b] },
+           version: tr.version, expiresAt: tr.expiresAt };
+}
+function broadcastTradeState(room, tr) {
+  sendToPid(room, tr.a, tradeStateMsg(tr, tr.a));
+  sendToPid(room, tr.b, tradeStateMsg(tr, tr.b));
+}
+function abortTrade(room, tr, reason) {
+  if (tr.status !== 'pending' && tr.status !== 'active') return;
+  tr.status = 'aborted';
+  tr.abortReason = reason;
+  tr.closedAt = now();
+  const msg = { t: 'event', kind: 'trade-abort',
+                eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+                from: 'server', serverTs: now(), tid: tr.tid, reason };
+  sendToPid(room, tr.a, msg);
+  sendToPid(room, tr.b, msg);
+}
+function abortTradeOf(room, pid, reason) {
+  const tr = tradeOfPid(room, pid);
+  if (tr) abortTrade(room, tr, reason);
+}
+function commitTrade(room, tr) {
+  tr.status = 'committed';
+  tr.committedAt = now();
+  // commitId estável derivado de tid+versão+par: duplicar o confirm depois
+  // devolve o MESMO commit (idempotência), nunca um segundo.
+  tr.commitId = tr.tid + '-' + tr.version + '-' +
+    crypto.createHash('sha256')
+      .update(tr.tid + ':' + tr.version + ':' + tr.a + ':' + tr.b)
+      .digest('hex').slice(0, 16);
+  room.tradeAudit.push({ tid: tr.tid, commitId: tr.commitId, a: tr.a, b: tr.b,
+                         version: tr.version, at: tr.committedAt,
+                         giveA: tr.offers[tr.a], giveB: tr.offers[tr.b] });
+  if (room.tradeAudit.length > 500) {
+    room.tradeAudit.splice(0, room.tradeAudit.length - 500);
+  }
+  console.log(`[sala ${room.id}] troca commit ${tr.commitId} ` +
+    `${tr.a}(${tr.offers[tr.a].length} itens) <-> ${tr.b}(${tr.offers[tr.b].length} itens) v${tr.version}`);
+  sendTradeCommit(room, tr, tr.a);
+  sendTradeCommit(room, tr, tr.b);
+}
+function sendTradeCommit(room, tr, forPid) {
+  const other = forPid === tr.a ? tr.b : tr.a;
+  sendToPid(room, forPid, {
+    t: 'event', kind: 'trade-commit',
+    eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+    from: 'server', serverTs: now(), tid: tr.tid, commitId: tr.commitId,
+    version: tr.version, peer: other,
+    give: tr.offers[forPid], get: tr.offers[other],
+  });
+}
+function tickTrades(room, t) {
+  for (const tr of [...room.trades.values()]) {
+    if ((tr.status === 'pending' || tr.status === 'active') && t >= tr.expiresAt) {
+      abortTrade(room, tr, 'timeout');
+    } else if (tr.status === 'committed' &&
+               t - tr.committedAt >= CFG.tradeCommitKeepSec * 1000) {
+      room.trades.delete(tr.tid);   // janela de idempotência encerrada
+    } else if (tr.status === 'aborted' && t - (tr.closedAt || 0) >= 60000) {
+      room.trades.delete(tr.tid);
+    }
+  }
+}
+function handleTradeEvent(conn, msg, kind, eid) {
+  const p = conn.player, room = conn.room, t = now();
+  const to = typeof msg.to === 'string' ? msg.to : '';
+  const tid = typeof msg.tid === 'string' ? msg.tid : '';
+  if (!PID_RE.test(to) || !/^[A-Za-z0-9_-]{1,64}$/.test(tid)) {
+    return conn.sendError('invalid-event', 'trade-*: precisa de `to` (pid/sessionId do destinatário) e `tid` válidos.');
+  }
+  const target = room.players.get(to) ||
+    [...room.players.values()].find(pl => pl.sessionId === to);
+  if (!target) return conn.sendError('player-not-found', 'Destinatário da troca não está na sala.');
+  if (target.pid === p.pid) return conn.sendError('invalid-event', 'trade-*: destinatário é você mesmo.');
+  const forward = () => {   // compat: evento direcionado como nas versões anteriores
+    if (target.conn && !target.conn.closed) {
+      target.conn.send({ t: 'event', kind, eid, from: p.pid,
+                         fromSessionId: p.sessionId, name: p.name,
+                         serverTs: t, to, tid });
+    }
+  };
+  let tr = room.trades.get(tid);
+
+  if (kind === 'trade-req') {
+    if (tr && (tr.status === 'pending' || tr.status === 'active')) {
+      if (tr.a === p.pid && tr.b === target.pid) {
+        forward();   // req duplicado (retry): reentrega, sem criar outra
+        if (tr.status === 'active') conn.send(tradeStateMsg(tr, p.pid));
+        return;
+      }
+      return conn.sendError('trade-busy', 'Esse tid já está em uso numa outra troca.');
+    }
+    if (!rateOk(p.rate.tradeReq, 10, 60000, t)) {
+      return conn.sendError('rate-limited', 'Trocas: pedidos demais seguidos; aguarde um pouco.');
+    }
+    if (tradeOfPid(room, p.pid) || tradeOfPid(room, target.pid)) {
+      return conn.sendError('trade-busy', 'Você ou o outro jogador já está numa troca.');
+    }
+    if (!target.conn || target.conn.closed || target.stale) {
+      return conn.sendError('player-unavailable', 'Destinatário está reconectando; tente a troca de novo quando ele voltar.');
+    }
+    tr = { tid, a: p.pid, b: target.pid, status: 'pending',
+           offers: { [p.pid]: [], [target.pid]: [] },
+           confirmed: { [p.pid]: false, [target.pid]: false },
+           version: 0, createdAt: t,
+           expiresAt: t + CFG.tradeReqTimeoutSec * 1000,
+           commitId: null, committedAt: 0, closedAt: 0 };
+    room.trades.set(tid, tr);   // substitui registro abortado/commitado velho
+    forward();
+    return;
+  }
+
+  // demais kinds exigem a troca existente entre exatamente este par
+  if (!tr || !((tr.a === p.pid && tr.b === target.pid) ||
+               (tr.b === p.pid && tr.a === target.pid))) {
+    return conn.sendError('trade-not-found', 'Troca não encontrada (tid/par não batem).');
+  }
+  if (tr.status === 'committed') {
+    if (kind === 'trade-confirm') { sendTradeCommit(room, tr, p.pid); return; }
+    return conn.sendError('trade-closed', 'Essa troca já foi concluída.');
+  }
+  if (tr.status === 'aborted') {
+    return conn.sendError('trade-closed', 'Essa troca foi cancelada.');
+  }
+
+  if (kind === 'trade-accept') {
+    if (tr.status !== 'pending' || tr.b !== p.pid) {
+      return conn.sendError('trade-not-active', 'Só o destinatário aceita um pedido pendente.');
+    }
+    tr.status = 'active';
+    tr.expiresAt = t + CFG.tradeTimeoutSec * 1000;
+    forward();
+    broadcastTradeState(room, tr);
+    return;
+  }
+  if (kind === 'trade-decline') {
+    if (tr.status !== 'pending' || tr.b !== p.pid) {
+      return conn.sendError('trade-not-active', 'Só o destinatário recusa um pedido pendente.');
+    }
+    forward();
+    abortTrade(room, tr, 'declined');
+    return;
+  }
+  if (kind === 'trade-cancel') {
+    forward();
+    abortTrade(room, tr, 'cancelled');
+    return;
+  }
+  if (tr.status !== 'active') {
+    return conn.sendError('trade-not-active', 'A troca ainda não foi aceita.');
+  }
+  if (kind === 'trade-offer') {
+    // itens em msg.items (protocolo v16); aceita também offer como lista,
+    // offer.items, e o formato antigo de 1 peixe {uid, fishId, label}.
+    let rawItems = null;
+    if (Array.isArray(msg.items)) rawItems = msg.items;
+    else if (Array.isArray(msg.offer)) rawItems = msg.offer;
+    else if (msg.offer && Array.isArray(msg.offer.items)) rawItems = msg.offer.items;
+    else if (msg.offer && typeof msg.offer === 'object') {
+      rawItems = [{ kind: 'fish', id: msg.offer.fishId, uid: msg.offer.uid,
+                    label: msg.offer.label,
+                    data: { fishId: msg.offer.fishId, name: msg.offer.label } }];
+    }
+    const res = sanitizeTradeItems(rawItems);
+    if (res.error) return conn.sendError(res.error, res.message);
+    tr.offers[p.pid] = res.items;
+    tr.version++;
+    tr.confirmed[tr.a] = false;   // oferta mudou: ninguém confirmou ISTO
+    tr.confirmed[tr.b] = false;
+    broadcastTradeState(room, tr);
+    return;
+  }
+  if (kind === 'trade-confirm') {
+    if (msg.version !== undefined && Number(msg.version) !== tr.version) {
+      conn.sendError('trade-version-mismatch',
+        'A oferta mudou desde a sua confirmação; confira a oferta atual e confirme de novo.');
+      conn.send(tradeStateMsg(tr, p.pid));
+      return;
+    }
+    tr.confirmed[p.pid] = true;
+    if (tr.confirmed[tr.a] && tr.confirmed[tr.b]) commitTrade(room, tr);
+    else broadcastTradeState(room, tr);
+    return;
+  }
+  return conn.sendError('unknown-event', `Evento desconhecido: ${kind}`);
 }
 
 const SERVER_ONLY_KINDS = new Set(['world-state', 'goal-state', 'room-close']);
@@ -884,6 +1467,10 @@ function handleEvent(conn, msg) {
   if (!rateOk(p.rate.event, 30, 5000, t)) {
     return conn.sendError('rate-limited', 'Eventos: no máximo 30 a cada 5 segundos.');
   }
+  // Trocas têm idempotência própria (tid/versão/commit): não passam pelo
+  // dedupe genérico por eid — um confirm repetido após o commit precisa
+  // receber o mesmo trade-commit de volta, não silêncio.
+  if (kind.startsWith('trade-')) return handleTradeEvent(conn, msg, kind, eid);
   const dedupeKey = p.pid + ':' + eid;
   if (room.seenEvents.has(dedupeKey)) return;              // duplicado: ignora em silêncio
 
@@ -916,6 +1503,7 @@ function handleEvent(conn, msg) {
       data.fish = cleanStr(msg.fish, 80, 'um peixe');
     }
     const rar = cleanIdStr(msg.rarity, 32); if (rar) data.rarity = rar;
+    const fid = cleanIdStr(msg.fishId, 48); if (fid) data.fishId = fid;
     if (typeof msg.mut === 'string') data.mut = cleanStr(msg.mut, 48, '');
     const kg = Number(msg.kg);
     if (msg.kg !== undefined && msg.kg !== null) {
@@ -927,6 +1515,16 @@ function handleEvent(conn, msg) {
     if (msg.x !== undefined && msg.x !== null && Number.isFinite(Number(msg.x))) data.x = clamp(Math.round(Number(msg.x)), -COORD_LIMIT, COORD_LIMIT);
     if (msg.y !== undefined && msg.y !== null && Number.isFinite(Number(msg.y))) data.y = clamp(Math.round(Number(msg.y)), -COORD_LIMIT, COORD_LIMIT);
     if (msg.v !== undefined) data.v = bool01(msg.v);
+    // Serpente Anciã de Vertigo: só existe na água neon da Bolsa Fantasma.
+    // O cliente anuncia pelo nome (fish) e/ou fishId; fora da janela ativa
+    // o servidor recusa — não retransmite e NÃO conta na meta.
+    const fishNorm = normalizeForFilter(data.fish || '');
+    const isSerpente = data.fishId === 'serpente_ancia' ||
+      fishNorm.includes('serpente ancia');
+    if (isSerpente && !ghostBagScheduleAt(t).active) {
+      return conn.sendError('serpente-invalid',
+        'A Serpente Anciã só pode ser capturada com a Bolsa Fantasma ativa.');
+    }
     room.markSeen(dedupeKey);
     // meta coletiva autoritativa: conta UMA vez por (pid, eid)
     room.goal.catches += copies;
@@ -938,34 +1536,7 @@ function handleEvent(conn, msg) {
     room.broadcastGoal();   // todos (inclusive quem pescou), paginado se preciso
     return;
   }
-  // trade-*: destino e tid obrigatórios e validados; entrega só ao destinatário
-  const to = typeof msg.to === 'string' ? msg.to : '';
-  const tid = typeof msg.tid === 'string' ? msg.tid : '';
-  if (!PID_RE.test(to) || !/^[A-Za-z0-9_-]{1,64}$/.test(tid)) {
-    return conn.sendError('invalid-event', 'trade-*: precisa de `to` (pid/sessionId do destinatário) e `tid` válidos.');
-  }
-  const data = { to, tid };
-  if (msg.offer !== undefined) {
-    const o = msg.offer;
-    if (!o || typeof o !== 'object' || Array.isArray(o)) {
-      return conn.sendError('invalid-event', 'trade-offer: offer deve ser objeto {uid, fishId, label}.');
-    }
-    data.offer = {
-      uid: cleanStr(typeof o.uid === 'string' ? o.uid : '', 64, ''),
-      fishId: cleanIdStr(o.fishId, 48) || '',
-      label: cleanStr(typeof o.label === 'string' ? o.label : '', 120, ''),
-    };
-  }
-  room.markSeen(dedupeKey);
-  const target = room.players.get(to) ||
-    [...room.players.values()].find(pl => pl.sessionId === to);
-  if (!target) return conn.sendError('player-not-found', 'Destinatário da troca não está na sala.');
-  if (target.pid === p.pid) return conn.sendError('invalid-event', 'trade-*: destinatário é você mesmo.');
-  if (!target.conn || target.conn.closed || target.stale) {
-    return conn.sendError('player-unavailable', 'Destinatário está reconectando; tente a troca de novo quando ele voltar.');
-  }
-  target.conn.send({ t: 'event', kind, eid, from: p.pid, fromSessionId: p.sessionId,
-                     name: p.name, serverTs: t, ...data });
+  return conn.sendError('unknown-event', `Evento desconhecido: ${kind}`);
 }
 
 // Botão de teste (redemoinho/evento oceânico): conectado, quem cria é o
@@ -1157,4 +1728,5 @@ if (require.main === module) {
   process.on('SIGINT', shutdown);
 }
 
-module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS };
+module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS,
+                   ghostBagScheduleAt, isFilteredText, sanitizeTradeItems };
