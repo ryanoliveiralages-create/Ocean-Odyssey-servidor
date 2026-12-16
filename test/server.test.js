@@ -6,6 +6,12 @@
  * Rodar: npm test   (ou: node test/server.test.js)
  */
 const net = require('net');
+const fs = require('fs');
+const os = require('os');
+// testes legados: sem persistência em disco e sem intervalo mínimo de
+// captura (a seção v17.2 liga os dois explicitamente nos seus servidores)
+process.env.OO_STATE_FILE = 'off';
+process.env.OO_CATCH_MIN_INTERVAL_MS = '0';
 const http = require('http');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
@@ -19,6 +25,7 @@ function check(name, cond, extra) {
   else { failed++; console.log('FALHA ' + name + (extra ? ' — ' + extra : '')); }
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const TOKENS = new Map();   // pid -> sessionToken mais recente (cliente v17.2)
 
 // ------------------------------------------------ cliente WS mínimo (RFC6455)
 class WsClient {
@@ -84,6 +91,7 @@ class WsClient {
       }
       if (opcode === 0x1) {
         let msg; try { msg = JSON.parse(payload.toString('utf8')); } catch (e) { continue; }
+        if (msg.t === 'welcome' && msg.sessionToken) TOKENS.set(msg.pid, msg.sessionToken);
         this.messages.push(msg);
         this.waiters = this.waiters.filter(w => !w(msg));
       }
@@ -101,7 +109,14 @@ class WsClient {
     for (let i = 0; i < masked.length; i++) masked[i] ^= mask[i & 3];
     this.sock.write(Buffer.concat([head, mask, masked]));
   }
-  send(obj) { this._frame(0x1, Buffer.from(JSON.stringify(obj), 'utf8')); }
+  send(obj) {
+    if (obj && obj.t === 'hello') {
+      obj = { ...obj };
+      if ('stok' in obj) { if (obj.stok === null) delete obj.stok; }
+      else if (TOKENS.has(obj.pid)) obj.stok = TOKENS.get(obj.pid);
+    }
+    this._frame(0x1, Buffer.from(JSON.stringify(obj), 'utf8'));
+  }
   sendRaw(text) { this._frame(0x1, Buffer.from(text, 'utf8')); }
   sendFragmented(obj) {
     const s = Buffer.from(JSON.stringify(obj), 'utf8');
@@ -211,6 +226,8 @@ async function main() {
       typeof welA.world.tod === 'number' && typeof welA.world.weather === 'string' &&
       welA.world.aurora === 0 && 'ev' in welA.world && 'nextEventAt' in welA.world &&
       welA.world.whirlpool === null && typeof welA.world.whirlpoolNextAt === 'number');
+    check('welcome A: sessionToken emitido (v17.2, >=40 chars)',
+      typeof welA.sessionToken === 'string' && welA.sessionToken.length >= 40);
     check('welcome A: goal zerado {catches:0,parts:[]}',
       welA.goal.catches === 0 && Array.isArray(welA.goal.parts) && welA.goal.parts.length === 0);
 
@@ -312,16 +329,16 @@ async function main() {
     check('chat rate limit 3/3s (4ª barrada)', A.count(m => m.t === 'chat' && String(m.mid).startsWith('spam-')) === 3);
 
     // --- evento catch: retransmite, conta meta 1x por eid, goal-state p/ todos
-    A.send({ t: 'event', kind: 'catch', eid: 'catch-1', fish: 'Peixe-Rei', rarity: 'Lendario', n2: 2, kg: 10.5 });
+    A.send({ t: 'event', kind: 'catch', eid: 'catch-1', fish: 'Peixe-Galo Real', rarity: 'Epico', n2: 2, kg: 10.5 });
     const catchB = await B.waitFor(m => m.t === 'event' && m.kind === 'catch' && m.eid === 'catch-1', 5000, 'catch em B');
     check('catch retransmitido com from/name e extras preservados (fish/rarity/kg/n2/eid)',
-      catchB.from === 'jogador-a' && catchB.name === 'Alice' && catchB.fish === 'Peixe-Rei' &&
-      catchB.rarity === 'Lendario' && catchB.kg === 10.5 && catchB.n2 === 2 && catchB.copies === 2);
+      catchB.from === 'jogador-a' && catchB.name === 'Alice' && catchB.fish === 'Peixe-Galo Real' &&
+      catchB.rarity === 'Epico' && catchB.kg === 10.5 && catchB.n2 === 2 && catchB.copies === 2);
     const goalA = await A.waitFor(m => m.t === 'event' && m.kind === 'goal-state' && m.goal.catches === 2, 5000, 'goal-state em A');
     check('goal-state: catches=2, parts=[{pid,n,c}]',
       goalA.goal.parts.length === 1 && goalA.goal.parts[0].pid === 'jogador-a' &&
       goalA.goal.parts[0].n === 'Alice' && goalA.goal.parts[0].c === 2, JSON.stringify(goalA.goal));
-    A.send({ t: 'event', kind: 'catch', eid: 'catch-1', fish: 'Peixe-Rei', rarity: 'Lendario', copies: 2 }); // duplicado
+    A.send({ t: 'event', kind: 'catch', eid: 'catch-1', fish: 'Peixe-Galo Real', rarity: 'Epico', copies: 2 }); // duplicado
     await sleep(300);
     check('catch duplicado (mesmo eid) não retransmite nem conta de novo',
       B.count(m => m.t === 'event' && m.kind === 'catch') === 1);
@@ -390,7 +407,9 @@ async function main() {
     A.send({ t: 'event', kind: 'catch', eid: 'catch-invalido', copies: 9 });
     await sleep(250);
     check('trade sem destino e catch inválido recusados',
-      A.count(m => m.t === 'error' && m.code === 'invalid-event') >= 2);
+      A.count(m => m.t === 'error' && m.code === 'invalid-event') >= 1 &&
+      A.count(m => m.t === 'error' && m.code === 'catch-rejected' &&
+        m.reason === 'invalid-copies') === 1);
 
     // --- ping JSON + ping de protocolo + JSON inválido + mensagem >64KB
     A.send({ t: 'ping', ts: 12345 });
@@ -478,9 +497,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 17.1.0',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 17.2.0',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '17.1.0', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '17.2.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -622,7 +641,7 @@ async function main() {
         await c.waitFor(m => m.t === 'welcome', 5000, 'welcome meta ' + i);
       }
       for (let i = 1; i <= 25; i++) {
-        crowd[i - 1].send({ t: 'event', kind: 'catch', eid: 'meta-' + i, fish: 'Peixe', rarity: 'Comum', copies: 1, kg: 1 });
+        crowd[i - 1].send({ t: 'event', kind: 'catch', eid: 'meta-' + i, fish: 'Sardinha Azul', rarity: 'Comum', copies: 1, kg: 1 });
       }
       const page2 = await crowd[24].waitFor(m => m.t === 'event' && m.kind === 'goal-state' &&
         m.goal.catches === 25 && m.goal.page === 2, 8000, 'goal página 2');
@@ -659,6 +678,15 @@ async function main() {
       check('filtro unit: palavras comuns liberadas (whitelist)',
         allowed.every(t => !srv.isFilteredText(t)),
         allowed.filter(t => srv.isFilteredText(t)).join(','));
+      check('espécies unit: tabela com 218 espécies', srv.SPECIES.length === 218);
+      const fakeRoom = { ev: null, lastEv: null };
+      const fakePlayer = { hasState: false, vertigo: 0, lastCatchAt: 0, rate: { catch: [] } };
+      check('catch unit: espécie inventada rejeitada',
+        srv.validateCatch({ fish: 'Peixe Inventado', rarity: 'Secreto', kg: 1 },
+          fakeRoom, fakePlayer, Date.now()).reason === 'unknown-species');
+      check('catch unit: kg impossível rejeitado',
+        srv.validateCatch({ fish: 'Sardinha Azul', rarity: 'Comum', kg: 9999 },
+          fakeRoom, fakePlayer, Date.now()).reason === 'kg-out-of-range');
       const rod = srv.sanitizeTradeItems([{ kind: 'rod', id: 'vara_x' }]);
       check('troca unit: vara rejeitada no saneamento (trade-item-forbidden)',
         rod.error === 'trade-item-forbidden');
@@ -767,9 +795,10 @@ async function main() {
       // --- Serpente fora da janela: recusada, não conta; peixe normal conta
       A4.send({ t: 'event', kind: 'catch', eid: 'serp-1', fish: 'Serpente Anciã de Vertigo',
                 fishId: 'serpente_ancia', rarity: 'Secreto', copies: 1, kg: 500, v: 1 });
-      const serpErr = await A4.waitFor(m => m.t === 'error' && m.code === 'serpente-invalid',
+      const serpErr = await A4.waitFor(m => m.t === 'error' &&
+        m.code === 'catch-rejected' && m.reason === 'serpente-invalid',
         5000, 'serpente-invalid');
-      check('Serpente fora da Bolsa recusada (serpente-invalid)', !!serpErr);
+      check('Serpente fora da Bolsa recusada (catch-rejected/serpente-invalid)', !!serpErr);
       A4.send({ t: 'event', kind: 'catch', eid: 'normal-1', fish: 'Serpente dos Raios',
                 rarity: 'Lendario', copies: 1, kg: 700 });
       await B4.waitFor(m => m.t === 'event' && m.kind === 'catch' && m.eid === 'normal-1',
@@ -791,15 +820,15 @@ async function main() {
         ts0.status === 'active' && ts0.offers['jogador-a4'].length === 0 &&
         ts0.confirmed['jogador-a4'] === false);
       ev4(A4, 'trade-offer', 'tr1-off-a', { to: 'sessao-b4', tid: 'troca-1', items: [
-        { kind: 'fish', id: 'peixe_rei', uid: 'fish-uid-1', qty: 1, label: 'texto livre',
-          data: { fishId: 'peixe_rei', name: 'Peixe-Rei', rarity: 'Lendario',
+        { kind: 'fish', id: 'evento_cardume', uid: 'fish-uid-1', qty: 1, label: 'texto livre',
+          data: { fishId: 'evento_cardume', name: 'Peixe-Rei do Cardume', rarity: 'Lendario',
                   mutation: 'Dourada', weight: 12.34, value: 5000 } },
         { kind: 'material', id: 'escama_cristalina', qty: 5, label: 'Escama Cristalina' } ] });
       const ts1 = await B4.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
         m.tid === 'troca-1' && m.version === 1, 5000, 'trade-state v1');
       check('oferta guardada no servidor, label do peixe regenerado dos dados',
         ts1.offers['jogador-a4'].length === 2 &&
-        ts1.offers['jogador-a4'][0].label === 'Dourada Peixe-Rei 12.3kg' &&
+        ts1.offers['jogador-a4'][0].label === 'Dourada Peixe-Rei do Cardume 12.3kg' &&
         ts1.offers['jogador-a4'][1].qty === 5);
       ev4(B4, 'trade-offer', 'tr1-off-b', { to: 'sessao-a4', tid: 'troca-1', items: [
         { kind: 'potion', id: 'pocao_sorte', qty: 2, label: 'Poção de Sorte' } ] });
@@ -956,7 +985,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v17.1.0 no health', health7.version === '17.1.0');
+      check('servidor v17.2.0 no health', health7.version === '17.2.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1014,6 +1043,337 @@ async function main() {
       check('um jogador sozinho não desbloqueia coop', A7.count(m => m.kind === 'coop-unlock') === 1);
       A7.destroy(); B7.destroy();
     } finally { server7.kill('SIGTERM'); }
+    // ================= v17.2: token, captura validada, persistência =================
+    const spawnSrv = (port, envExtra) => spawn(process.execPath,
+      [path.join(__dirname, '..', 'server.js')], {
+        env: { ...process.env, PORT: String(port), ...(envExtra || {}) },
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+    const waitHealth = async (port) => {
+      for (let i = 0; i < 60; i++) {
+        try { return JSON.parse((await httpGet('/', port)).body); }
+        catch (e) { await sleep(100); }
+      }
+      throw new Error('health não respondeu na porta ' + port);
+    };
+    const killWait = (proc) => new Promise(resolve => {
+      proc.once('exit', () => resolve());
+      proc.kill('SIGTERM');
+      setTimeout(resolve, 4000);
+    });
+    const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oo-state-'));
+    const stateFile = path.join(stateDir, 'oo-state.json');
+    const PORT8 = PORT + 11000;
+    const env8 = { OO_STATE_FILE: stateFile, OO_STATE_SAVE_SEC: '1',
+                   OO_GRACE_SEC: '1', OO_CATCH_MIN_INTERVAL_MS: '1200',
+                   OO_START_TOD: '20' };
+    let commitId8 = null, unlockId8 = null;
+    const server8a = spawnSrv(PORT8, env8);
+    try {
+      const health8 = await waitHealth(PORT8);
+      check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
+        health8.version === '17.2.0' && health8.persistence.enabled === true &&
+        health8.persistence.restored === false &&
+        health8.persistence.pathConfigured === true &&
+        health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
+      const hello8 = (pid, name, extra) => ({ t: 'hello', pid,
+        sessionId: 'sessao-' + pid.slice(-2), name, room: 'sala-persist',
+        level: 30, rod: '', boat: null, ...(extra || {}) });
+      const A8 = new WsClient(); await A8.connect(PORT8);
+      A8.send(hello8('jogador-p8', 'Paula'));
+      const welA8 = await A8.waitFor(m => m.t === 'welcome', 5000, 'welcome A8');
+      check('v17.2 primeiro hello emite sessionToken',
+        typeof welA8.sessionToken === 'string' && welA8.sessionToken.length >= 40);
+      const B8 = new WsClient(); await B8.connect(PORT8);
+      B8.send(hello8('jogador-q8', 'Quim'));
+      await B8.waitFor(m => m.t === 'welcome', 5000, 'welcome B8');
+
+      // impersonação: pid conhecido sem token / token errado = 4003, sem
+      // derrubar a sessão legítima
+      const X8 = new WsClient(); await X8.connect(PORT8);
+      X8.send(hello8('jogador-p8', 'Impostor', { stok: null }));
+      const impErr = await X8.waitFor(m => m.t === 'error' &&
+        m.code === 'session-token-invalid', 5000, 'session-token-invalid sem stok');
+      check('impersonação sem stok recusada (session-token-invalid + close 4003)',
+        !!impErr && (await X8.waitClosed()) === 4003);
+      const Y8 = new WsClient(); await Y8.connect(PORT8);
+      Y8.send(hello8('jogador-p8', 'Impostor', { stok: 'token-errado-0123456789abcdef' }));
+      await Y8.waitFor(m => m.t === 'error' && m.code === 'session-token-invalid',
+        5000, 'session-token-invalid stok errado');
+      check('impersonação com stok errado recusada (close 4003)',
+        (await Y8.waitClosed()) === 4003);
+      A8.send({ t: 'ping', ts: 777 });
+      await A8.waitFor(m => m.t === 'pong' && m.ts === 777, 5000, 'A8 segue viva');
+      check('sessão legítima não cai com tentativa de impersonação', true);
+      X8.destroy(); Y8.destroy();
+
+      // captura válida conta; impossíveis são catch-rejected e não contam
+      const catch8 = (eid, extra) => ({ t: 'event', kind: 'catch', eid,
+        fish: 'Sardinha Azul', rarity: 'Comum', kg: 1, copies: 1, mut: '', v: 0,
+        ...(extra || {}) });
+      A8.send(catch8('persist-catch-1', { copies: 2 }));
+      await B8.waitFor(m => m.t === 'event' && m.kind === 'catch' &&
+        m.eid === 'persist-catch-1', 5000, 'catch válido B8');
+      await A8.waitFor(m => m.t === 'event' && m.kind === 'goal-state' &&
+        m.goal.catches === 2, 5000, 'goal=2');
+      A8.send(catch8('bad-1', { fish: 'Peixe Inventado', rarity: 'Secreto' }));
+      A8.send(catch8('bad-2', { rarity: 'Secreto' }));
+      A8.send(catch8('bad-3', { kg: 9999 }));
+      A8.send(catch8('bad-4', { value: 999999 }));
+      A8.send(catch8('bad-5', { fish: 'Peixe-Lanterna Abissal', rarity: 'Comum', kg: 3 }));
+      A8.send(catch8('bad-6'));   // válida, mas rápida demais após a aceita
+      await sleep(600);
+      const reasons = A8.messages.filter(m => m.code === 'catch-rejected')
+        .map(m => m.reason);
+      check('catch-rejected: espécie/raridade/kg/valor/região/ritmo impossíveis',
+        reasons.includes('unknown-species') && reasons.includes('rarity-mismatch') &&
+        reasons.includes('kg-out-of-range') && reasons.includes('value-out-of-range') &&
+        reasons.includes('region-mismatch') && reasons.includes('catch-too-fast'),
+        reasons.join(','));
+      check('catch rejeitado não retransmite p/ sala',
+        B8.count(m => m.t === 'event' && m.kind === 'catch') === 1);
+      A8.send({ t: 'event', kind: 'goal-sync-req', eid: 'gs-p8' });
+      const goal8 = await A8.waitFor(m => m.t === 'event' && m.kind === 'goal-state' &&
+        m.goal.catches === 2, 5000, 'goal segue 2');
+      check('catch rejeitado não conta na meta (segue 2)', !!goal8);
+      await sleep(1300);
+      A8.send(catch8('persist-catch-2'));
+      await A8.waitFor(m => m.t === 'event' && m.kind === 'goal-state' &&
+        m.goal.catches === 3, 5000, 'goal=3');
+      check('captura válida após o intervalo conta (meta=3)', true);
+
+      // troca completa (commit precisa sobreviver ao restart)
+      const ev8 = (c, kind, eid, extra) => c.send({ t: 'event', kind, eid, ...(extra || {}) });
+      ev8(A8, 'trade-req', 'tr8-req', { to: 'sessao-q8', tid: 'troca-persist' });
+      await B8.waitFor(m => m.t === 'event' && m.kind === 'trade-req', 5000, 'trade-req 8');
+      ev8(B8, 'trade-accept', 'tr8-acc', { to: 'sessao-p8', tid: 'troca-persist' });
+      await A8.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
+        m.version === 0, 5000, 'trade-state 8 v0');
+      ev8(A8, 'trade-offer', 'tr8-off-a', { to: 'sessao-q8', tid: 'troca-persist',
+        items: [{ kind: 'material', id: 'escama_cristalina', qty: 2, label: 'Escama' },
+                { kind: 'fish', id: 'fish_3', uid: 'fish-uid-8', qty: 1,
+                  data: { fishId: 'fish_3', name: 'Sardinha Azul', rarity: 'Comum',
+                          mutation: '', weight: 1.2, value: 40 } }] });
+      await B8.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
+        m.version === 1, 5000, 'trade-state 8 v1');
+      ev8(B8, 'trade-offer', 'tr8-off-bad', { to: 'sessao-p8', tid: 'troca-persist',
+        items: [{ kind: 'fish', id: 'fish_3', uid: 'fish-uid-9', qty: 2,
+                  data: { fishId: 'fish_3', name: 'Sardinha Azul', rarity: 'Comum',
+                          weight: 1, value: 40 } }] });
+      const qtyErr = await B8.waitFor(m => m.t === 'error' && m.code === 'invalid-event',
+        5000, 'qty peixe recusado');
+      check('troca: peixe (não empilhável) com qty=2 recusado', !!qtyErr);
+      ev8(B8, 'trade-offer', 'tr8-off-b', { to: 'sessao-p8', tid: 'troca-persist',
+        items: [{ kind: 'potion', id: 'pocao_sorte', qty: 1, label: 'Poção' }] });
+      await A8.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
+        m.version === 2, 5000, 'trade-state 8 v2');
+      ev8(A8, 'trade-confirm', 'tr8-conf-a', { to: 'sessao-q8', tid: 'troca-persist', version: 2 });
+      ev8(B8, 'trade-confirm', 'tr8-conf-b', { to: 'sessao-p8', tid: 'troca-persist', version: 2 });
+      const commit8 = await A8.waitFor(m => m.t === 'event' &&
+        m.kind === 'trade-commit' && m.tid === 'troca-persist', 5000, 'commit 8');
+      commitId8 = commit8.commitId;
+      check('troca commit antes do restart', !!commitId8);
+
+      // coop unlock (também persistido)
+      const anchor8 = { x: 5030, y: -1390, radius: 495 }, ang8 = -1.2;
+      const cx8 = anchor8.x + Math.cos(ang8) * (anchor8.radius + 300);
+      const cy8 = anchor8.y + Math.sin(ang8) * (anchor8.radius + 300);
+      const mech8 = (mech) => { const a = ang8 + 0.6 + mech * (Math.PI * 2 / 3);
+        return { x: Math.round(cx8 + Math.cos(a) * 95),
+                 y: Math.round(cy8 + Math.sin(a) * 95) }; };
+      const state8 = (name, pos) => ({ t: 'state', seq: 1, x: pos.x, y: pos.y,
+        vx: 0, vy: 0, dir: 'down', state: 'barco', vertigo: 0, inBoat: 1,
+        angle: 0, boatSpeed: 0, rod: '', lastRod: '', rodState: 'idle',
+        bobber: null, moving: 0, diving: 0, teleport: 1, suit: '', mask: 1,
+        tank: 1, level: 30, name });
+      A8.send(state8('Paula', mech8(0))); B8.send(state8('Quim', mech8(1)));
+      await sleep(400);
+      ev8(A8, 'coop-mech', 'coop-p8-1', { siteId: 'disc_santuario', mech: 0 });
+      await A8.waitFor(m => m.kind === 'coop-mech-ack', 5000, 'coop ack 8');
+      ev8(B8, 'coop-mech', 'coop-q8-1', { siteId: 'disc_santuario', mech: 1 });
+      const unlock8 = await A8.waitFor(m => m.kind === 'coop-unlock', 5000, 'unlock 8');
+      unlockId8 = unlock8.unlockId;
+      check('coop-unlock antes do restart', !!unlockId8);
+      A8.destroy(); B8.destroy();
+    } finally { await killWait(server8a); }
+
+    // snapshot em disco: meta/auditoria/hash — nunca o token em texto puro
+    const stateText = fs.readFileSync(stateFile, 'utf8');
+    const stateJson = JSON.parse(stateText);
+    const roomSaved = stateJson.rooms.find(r => r.id === 'sala-persist');
+    check('snapshot: sala com meta=3, auditoria de troca e unlock coop',
+      !!roomSaved && roomSaved.goal.catches === 3 &&
+      roomSaved.tradeAudit.length === 1 &&
+      roomSaved.tradeAudit[0].commitId === commitId8 &&
+      roomSaved.coopUnlocks.some(e => e[1] === unlockId8));
+    check('snapshot: só hash do token (texto puro não está no arquivo)',
+      /^[0-9a-f]{64}$/.test(stateJson.sessionTokens['jogador-p8'].hash) &&
+      !stateText.includes(TOKENS.get('jogador-p8')));
+
+    // restart: restaura mundo/meta/token/troca/coop sem duplicar nada
+    const server8b = spawnSrv(PORT8, env8);
+    try {
+      const health8b = await waitHealth(PORT8);
+      check('restart: health persistence.restored=true, sala restaurada',
+        health8b.persistence.restored === true && health8b.rooms === 1,
+        JSON.stringify(health8b.persistence));
+      const hello8b = (pid, name, extra) => ({ t: 'hello', pid,
+        sessionId: 'sessao-' + pid.slice(-2), name, room: 'sala-persist',
+        level: 30, rod: '', boat: null, ...(extra || {}) });
+      const Z8 = new WsClient(); await Z8.connect(PORT8);
+      Z8.send(hello8b('jogador-p8', 'Impostor', { stok: null }));
+      await Z8.waitFor(m => m.t === 'error' && m.code === 'session-token-invalid',
+        5000, 'token persistido exige stok');
+      check('restart: pid restaurado sem stok continua recusado (4003)',
+        (await Z8.waitClosed()) === 4003);
+      Z8.destroy();
+      const tokenBefore = TOKENS.get('jogador-p8');
+      const A8b = new WsClient(); await A8b.connect(PORT8);
+      A8b.send(hello8b('jogador-p8', 'Paula'));   // stok injetado pelo harness
+      const welA8b = await A8b.waitFor(m => m.t === 'welcome', 5000, 'welcome A8b');
+      check('restart: welcome com meta restaurada (catches=3) e mundo',
+        welA8b.goal.catches === 3 && welA8b.goal.parts.length === 1 &&
+        typeof welA8b.world.tod === 'number' && !!welA8b.world.ghostBag);
+      check('rotação: welcome traz sessionToken novo != anterior',
+        !!welA8b.sessionToken && welA8b.sessionToken !== tokenBefore);
+      // graça: token anterior ainda vale por 60s (corrida de abas)
+      const A8old = new WsClient(); await A8old.connect(PORT8);
+      A8old.send(hello8b('jogador-p8', 'Paula', { stok: tokenBefore }));
+      const welOld = await A8old.waitFor(m => m.t === 'welcome', 5000, 'welcome graça');
+      check('rotação: token anterior aceito dentro da graça de 60s',
+        !!welOld.sessionToken && welOld.sessionToken !== welA8b.sessionToken);
+      const A8c = new WsClient(); await A8c.connect(PORT8);
+      A8c.send(hello8b('jogador-p8', 'Paula'));
+      await A8c.waitFor(m => m.t === 'welcome', 5000, 'welcome A8c');
+      const B8b = new WsClient(); await B8b.connect(PORT8);
+      B8b.send(hello8b('jogador-q8', 'Quim'));
+      const welB8b = await B8b.waitFor(m => m.t === 'welcome', 5000, 'welcome B8b');
+      check('restart: os dois de volta, meta segue 3, sem duplicar jogador',
+        welB8b.players.length === 2 && welB8b.goal.catches === 3);
+      // catch duplicado pré-restart (mesmo eid) não conta de novo
+      A8c.send({ t: 'event', kind: 'catch', eid: 'persist-catch-1',
+        fish: 'Sardinha Azul', rarity: 'Comum', kg: 1, copies: 2, mut: '', v: 0 });
+      await sleep(400);
+      A8c.send({ t: 'event', kind: 'goal-sync-req', eid: 'gs-p8b' });
+      await A8c.waitFor(m => m.t === 'event' && m.kind === 'goal-state' &&
+        m.goal.catches === 3, 5000, 'goal segue 3 pós-duplicado');
+      check('restart: catch duplicado (eid antigo) não conta de novo',
+        B8b.count(m => m.t === 'event' && m.kind === 'catch') === 0);
+      // troca idempotente após restart: confirm duplicado = mesmo commit
+      A8c.send({ t: 'event', kind: 'trade-confirm', eid: 'tr8-conf-dup',
+        to: 'jogador-q8', tid: 'troca-persist', version: 2 });
+      const commit8b = await A8c.waitFor(m => m.t === 'event' &&
+        m.kind === 'trade-commit' && m.tid === 'troca-persist', 5000, 'commit pós-restart');
+      check('restart: trade-confirm duplicado devolve o MESMO commitId',
+        commit8b.commitId === commitId8 && commit8b.get.length === 1 &&
+        commit8b.give.length === 2);
+      // coop: mesmo eid pré-restart não gera unlock novo
+      const anchor8 = { x: 5030, y: -1390, radius: 495 }, ang8 = -1.2;
+      const cx8 = anchor8.x + Math.cos(ang8) * (anchor8.radius + 300);
+      const cy8 = anchor8.y + Math.sin(ang8) * (anchor8.radius + 300);
+      const mech8 = (mech) => { const a = ang8 + 0.6 + mech * (Math.PI * 2 / 3);
+        return { x: Math.round(cx8 + Math.cos(a) * 95),
+                 y: Math.round(cy8 + Math.sin(a) * 95) }; };
+      const state8b = (name, pos) => ({ t: 'state', seq: 1, x: pos.x, y: pos.y,
+        vx: 0, vy: 0, dir: 'down', state: 'barco', vertigo: 0, inBoat: 1,
+        angle: 0, boatSpeed: 0, rod: '', lastRod: '', rodState: 'idle',
+        bobber: null, moving: 0, diving: 0, teleport: 1, suit: '', mask: 1,
+        tank: 1, level: 30, name });
+      A8c.send(state8b('Paula', mech8(0))); B8b.send(state8b('Quim', mech8(1)));
+      await sleep(400);
+      B8b.send({ t: 'event', kind: 'coop-mech', eid: 'coop-q8-1',
+        siteId: 'disc_santuario', mech: 1 });
+      await sleep(600);
+      check('restart: coop-mech duplicado (eid antigo) não desbloqueia de novo',
+        A8c.count(m => m.kind === 'coop-unlock') === 0 &&
+        B8b.count(m => m.kind === 'coop-unlock') === 0);
+      A8b.destroy(); A8old.destroy(); A8c.destroy(); B8b.destroy();
+    } finally { await killWait(server8b); }
+    fs.rmSync(stateDir, { recursive: true, force: true });
+
+    // arquivo de estado corrompido: sobe limpo e preserva o original
+    const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oo-corrupt-'));
+    const corruptFile = path.join(corruptDir, 'oo-state.json');
+    fs.writeFileSync(corruptFile, 'isso não é json {{{');
+    const PORT8c = PORT + 12000;
+    const server8c = spawnSrv(PORT8c, { OO_STATE_FILE: corruptFile });
+    try {
+      const health8c = await waitHealth(PORT8c);
+      const backups = fs.readdirSync(corruptDir)
+        .filter(f => f.startsWith('oo-state.json.corrupt-'));
+      check('estado corrompido: servidor sobe, restored=false, original preservado',
+        health8c.ok === true && health8c.persistence.restored === false &&
+        backups.length === 1);
+    } finally { await killWait(server8c); }
+    fs.rmSync(corruptDir, { recursive: true, force: true });
+
+    // webhook de estado (opcional): recebe o snapshot, sem token puro
+    let webhookBody = null;
+    const webhookSrv = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', d => body += d);
+      req.on('end', () => { webhookBody = body; res.writeHead(200); res.end('ok'); });
+    });
+    await new Promise(r => webhookSrv.listen(0, '127.0.0.1', r));
+    const PORT8d = PORT + 13000;
+    const hookDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oo-hook-'));
+    const server8d = spawnSrv(PORT8d, {
+      OO_STATE_FILE: path.join(hookDir, 'oo-state.json'),
+      OO_STATE_WEBHOOK_URL: 'http://127.0.0.1:' + webhookSrv.address().port + '/state',
+      OO_STATE_SAVE_SEC: '1',
+    });
+    try {
+      await waitHealth(PORT8d);
+      const H8 = new WsClient(); await H8.connect(PORT8d);
+      H8.send({ t: 'hello', pid: 'jogador-h8', sessionId: 'sessao-h8', name: 'Hugo',
+        room: 'sala-hook', level: 1, rod: '', boat: null });
+      await H8.waitFor(m => m.t === 'welcome', 5000, 'welcome H8');
+      const deadlineHook = Date.now() + 5000;
+      while (!webhookBody && Date.now() < deadlineHook) await sleep(100);
+      const hookJson = webhookBody ? JSON.parse(webhookBody) : null;
+      check('webhook recebe snapshot com hash de token (sem texto puro)',
+        !!hookJson && hookJson.schema === 1 &&
+        /^[0-9a-f]{64}$/.test(hookJson.sessionTokens['jogador-h8'].hash) &&
+        !webhookBody.includes(TOKENS.get('jogador-h8')));
+      H8.destroy();
+    } finally { await killWait(server8d); webhookSrv.close(); }
+    fs.rmSync(hookDir, { recursive: true, force: true });
+
+    // ================= v17.2: carga simulada 2/10/20/32 =================
+    const PORT9 = PORT + 14000;
+    const server9 = spawnSrv(PORT9, {});
+    try {
+      await waitHealth(PORT9);
+      for (const n of [2, 10, 20, 32]) {
+        const tLoad = Date.now();
+        const clients = [];
+        for (let i = 0; i < n; i++) { const c = new WsClient(); await c.connect(PORT9); clients.push(c); }
+        clients.forEach((c, i) => c.send({ t: 'hello', pid: 'carga-' + n + '-' + i,
+          sessionId: 'sessao-carga-' + n + '-' + i, name: 'Carga' + i,
+          room: 'carga-' + n, level: 10, rod: '', boat: null }));
+        const welcomes = await Promise.all(clients.map((c, i) =>
+          c.waitFor(m => m.t === 'welcome', 10000, 'welcome carga ' + n + '/' + i)));
+        clients.forEach((c, i) => c.send({ t: 'state', seq: 1, x: i * 10, y: 0,
+          vx: 0, vy: 0, dir: 'right', state: 'pe', vertigo: 0, inBoat: 0,
+          angle: 0, boatSpeed: 0, rod: '', lastRod: '', rodState: 'idle',
+          bobber: null, moving: 0, diving: 0, teleport: 1, suit: '', mask: 1,
+          tank: 1, level: 10, name: 'Carga' + i }));
+        await sleep(700);
+        const healthLoad = JSON.parse((await httpGet('/', PORT9)).body);
+        const statesSeen = clients[0].count(m => m.t === 'player-state');
+        check('carga ' + n + ' clientes: welcomes, presença e health (' +
+            (Date.now() - tLoad) + 'ms)',
+          welcomes.every(w => w.players.length >= 1) &&
+          welcomes[n - 1].players.length === n &&
+          healthLoad.players === n && healthLoad.online === n &&
+          statesSeen >= n - 1,
+          'players=' + healthLoad.players + ' states=' + statesSeen);
+        clients.forEach(c => c.send({ t: 'leave' }));
+        await sleep(400);
+        clients.forEach(c => c.destroy());
+      }
+    } finally { await killWait(server9); }
+
   } finally {
     server.kill('SIGTERM');
   }

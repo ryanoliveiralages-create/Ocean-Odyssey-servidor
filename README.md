@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v17.1.0)
+# Ocean Odyssey — Servidor Multiplayer (v17.2.0)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -7,6 +7,10 @@ sala vê **o mesmo mundo**, sem depender de um jogador "líder". Na v16 ele
 também impõe o **filtro de chat/nomes**, valida a **Serpente Anciã** (só na
 janela da Bolsa), avisa a **morte neon** e guarda as **trocas entre
 jogadores em escrow** (varas nunca são negociáveis — imposto no servidor).
+Na **v17.2 (Segurança e Persistência)** ele ganha **token de sessão** por
+jogador (ninguém se passa pelo `pid` de outro), **validação de captura**
+contra a tabela das 218 espécies e **snapshot persistente** do mundo/meta/
+tokens/trocas, restaurado no restart.
 
 - **Node.js ≥ 18, zero dependências** (só biblioteca padrão: `http` + `crypto`).
   O WebSocket (RFC 6455) é implementado no próprio `server.js`.
@@ -35,7 +39,7 @@ npm start
 Saída esperada:
 
 ```
-[ocean-odyssey] servidor v17.1.0 ouvindo em 0.0.0.0:8080 (health: GET /)
+[ocean-odyssey] servidor v17.2.0 ouvindo em 0.0.0.0:8080 (health: GET /)
 ```
 
 Confira no navegador: `http://localhost:8080/` → deve mostrar algo como
@@ -81,10 +85,14 @@ npm test
 **Limite honesto do plano grátis do Render:** o servidor **dorme** depois de
 ~15 minutos sem ninguém conectado. O primeiro jogador a entrar acorda o
 servidor, mas isso leva **~30–60 segundos** (o jogo vai mostrar "conectando"
-nesse tempo) e **as salas são recriadas do zero** (mundo/meta resetam — o save
-de cada jogador, que fica no celular, não é afetado). Enquanto houver gente
-jogando, ele não dorme. Para nunca dormir, o plano pago mais barato do Render
-resolve.
+nesse tempo). Desde a v17.2 o estado é salvo em arquivo (`oo-state.json`) e
+restaurado no boot — **mas o disco do plano grátis é efêmero**: em deploy/
+restart do serviço o arquivo some e salas/meta/tokens resetam (o save de
+cada jogador, que fica no celular, não é afetado; o cliente precisa então
+reivindicar o `pid` de novo — o primeiro hello sem estado conhecido emite
+um token novo). O snapshot protege contra queda do processo e, com disco
+persistente (plano pago) + `OO_STATE_FILE` apontando para ele, sobrevive a
+deploys também. Enquanto houver gente jogando, ele não dorme.
 
 ## 3. Hospedar no Railway
 
@@ -186,6 +194,14 @@ Todas opcionais — sem nenhuma, valem os números do jogo. Veja `.env.example`.
 | `OO_TRADE_COMMIT_KEEP_SEC` | `600` | Tempo que o commit fica guardado p/ responder confirm duplicado (idempotência). |
 | `OO_HELLO_TIMEOUT_SEC` | `15` | Prazo para enviar o `hello` após conectar. |
 | `OO_MAX_CONNECTIONS` | `512` | Teto global de conexões WebSocket simultâneas. |
+| `OO_STATE_FILE` | `./oo-state.json` | Snapshot persistente (relativo ao diretório de trabalho). `off` desliga. Em disco persistente, aponte p/ lá (ex.: `/data/oo-state.json`). |
+| `OO_STATE_SAVE_SEC` | `15` | Intervalo do save periódico (`0` = só nos eventos críticos/shutdown). |
+| `OO_STATE_WEBHOOK_URL` | — | Se definido, cada save também faz POST do snapshot p/ essa URL (fire-and-forget; o servidor não busca de volta). |
+| `OO_STATE_WEBHOOK_SECRET` | — | Segredo enviado no header `x-oo-state-secret` do webhook. |
+| `OO_TOKEN_GRACE_SEC` | `60` | Graça do token anterior após rotação. |
+| `OO_CATCH_MIN_INTERVAL_MS` | `1500` | Intervalo mínimo entre capturas aceitas do mesmo jogador. |
+| `OO_CATCH_MAX_PER_MINUTE` | `20` | Teto de capturas aceitas por minuto/jogador. |
+| `OO_RESTORED_ROOM_TTL_SEC` | `604800` (7d) | Sala restaurada vazia só é apagada após isso (meta não some no restart). |
 
 As **âncoras de região** (onde os eventos oceânicos nascem, num anel ao redor
 da ilha) já vêm com as coordenadas reais das 16 regiões do jogo. Para mudar:
@@ -260,6 +276,39 @@ apagado 60s depois de esvaziar:
   `trade-abort`. **Varas nunca entram:** item `kind:"rod"` (ou desconhecido)
   rejeita a oferta inteira no servidor (`trade-item-forbidden`). Commits vão
   p/ uma auditoria em memória (últimos 500) + linha de log.
+- **Token de sessão (v17.2):** o primeiro `hello` de um `pid` desconhecido
+  recebe `sessionToken` no `welcome` (32 bytes aleatórios); o servidor guarda
+  só o **SHA-256**. Os próximos `hello` precisam trazer `stok` com o token
+  atual — sem ele ou com token errado: erro `session-token-invalid` e a
+  conexão fecha com código **4003**, sem admitir e sem derrubar quem já está
+  conectado com esse `pid`. Cada `hello` aceito **rotaciona** o token (o
+  `welcome` traz o novo; o anterior ainda vale por 60s de graça, p/ corrida
+  de abas/reconexão). O cliente deve guardar o token junto do `pid` e
+  atualizar a cada `welcome` que trouxer um. Perdeu o token = perdeu o `pid`
+  neste servidor (gere outro). Quem reivindica um `pid` primeiro, num
+  servidor sem estado, fica dono dele.
+- **Captura validada (v17.2):** o servidor tem a tabela das **218 espécies**
+  e confere cada `catch`: espécie existe (`fish`/`fishId`), raridade bate,
+  `kg` plausível (teto `maxKg×3`; Relíquia Encantada 21kg e nunca duplica),
+  `value` plausível p/ espécie/mutação, região/Vertigo/evento plausíveis
+  (espécie de Vertigo só com `v:1` e vice-versa; exclusiva de evento só com o evento
+  correspondente ativo ou encerrado há ≤120s; Serpente só na Bolsa ativa),
+  posição perto da presença validada, intervalo mínimo 1,5s e teto
+  20/min por jogador. Rejeitada: `catch-rejected` com `reason` só p/ quem
+  enviou — não retransmite, não conta na meta, não consome o `eid`.
+- **Persistência (v17.2):** snapshot JSON **atômico** (arquivo temporário +
+  fsync + rename, permissão 0600) em `OO_STATE_FILE` (padrão
+  `./oo-state.json`), a cada 15s, no `SIGTERM`/`SIGINT` e na hora em eventos
+  críticos (emissão/rotação de token, commit de troca, coop-unlock). No boot
+  restaura salas/mundo (relógio avança pelo tempo desligado; clima/evento/
+  redemoinho expirados são recalculados, Aurora só se ainda for noite),
+  meta coletiva, dedupe de eventos, coop unlocks, commits+auditoria de
+  troca (últimos 500), hashes de token e bans/mutes (estruturas reservadas;
+  ainda não há sistema de ban/mute). Troca pendente/ativa **não** sobrevive
+  a restart (nenhum item se move sem commit). Arquivo corrompido é
+  preservado como `oo-state.json.corrupt-<timestamp>` e o servidor sobe
+  limpo. **Nunca commite o `oo-state.json`** (tem hashes de token) — ele já
+  está no `.gitignore`. No Render free o disco é efêmero (ver passo 2).
 - **Presença:** estado de cada jogador retransmitido com validação
   (coordenadas limitadas a ±9000, velocidade a 900px/s, salto impossível
   "puxado" para o máximo plausível, limites de taxa — ver protocolo).
@@ -281,7 +330,7 @@ milissegundos**.
 
 | Mensagem | Campos | Observações |
 |---|---|---|
-| `hello` | `pid`, `sessionId`, `name`, `room`, `level`, `appearance:{o,sk,ha,ht,hs,g,fc,om,pm,pc,bm,ac}`, `rod`, `boat`, `lantern` | Primeira mensagem obrigatória. `pid` estável = identidade (reconexão com o mesmo `pid` substitui o socket antigo, sem duplicar e sem anunciar saída/entrada). `sessionId` é o id da sessão atual do cliente (usado como id do remoto e alvo de trocas); se ausente/inválido, vale o `pid`. |
+| `hello` | `pid`, `stok`, `sessionId`, `name`, `room`, `level`, `appearance:{o,sk,ha,ht,hs,g,fc,om,pm,pc,bm,ac}`, `rod`, `boat`, `lantern` | Primeira mensagem obrigatória. `pid` estável = identidade; `stok` = token de sessão do último `welcome.sessionToken` (obrigatório se o `pid` já é conhecido; ausente/errado = `session-token-invalid` + close 4003). Reconexão com o mesmo `pid`+`stok` substitui o socket antigo, sem duplicar e sem anunciar saída/entrada. `sessionId` é o id da sessão atual do cliente (usado como id do remoto e alvo de trocas); se ausente/inválido, vale o `pid`. |
 | `state` | `seq`, `x`, `y`, `vx`, `vy`, `dir`, `state`, `vertigo`, `inBoat`, `boat`, `angle`, `boatSpeed`, `rod`, `lastRod`, `rodState`, `bobber:[x,y]\|null`, `moving`, `diving`, `teleport`, `suit`, `mask`, `tank`, `lantern`, `appearance`, `level`, `name` | Presença completa (~10Hz; teto 30/s) — **todos** os campos são validados, guardados e retransmitidos no snapshot. `seq` inteiro crescente obrigatório — velho/duplicado é descartado (pode recomeçar após reconectar). Flags aceitam `1` ou `true`. `teleport:1` em viagem rápida/respawn libera o anti-salto (mudar `vertigo` também); sem isso, salto impossível sofre clamp suave. |
 | `chat` | `mid`, `text` | Máx. 120 caracteres (o que o cliente envia/consome), 3 mensagens/3s. Passa pelo filtro de linguagem: barrada, não retransmite e o remetente recebe `chat-filtered`. Ecoa para todos, inclusive o remetente (deduplique por `mid`). |
 | `whirlpool-test` / `test-event` | — | Botão de teste: recusado (`test-event-disabled`) salvo `OO_ALLOW_TEST_EVENTS=1`. |
@@ -295,13 +344,27 @@ milissegundos**.
 `goal-sync-req`, `world-sync-req`. Só os campos que o cliente usa são
 retransmitidos, validados (`catch`: `fish`, `fishId`, `rarity`, `mut`, `kg`,
 `n2`/`copies`, `x`, `y`, `v`; `trade-*`: `to`, `tid` e, no `trade-offer`,
-`items:[{kind,id,uid?,qty,label,data?}]`).
+`items:[{kind,id,uid?,qty,label,data?}]`; peixe da oferta é validado contra
+  a tabela de espécies — id/nome precisa existir, raridade/kg/valor
+  plausíveis, senão `trade-item-invalid`; item não empilhável exige `qty=1`).
 O `from` oficial é sempre o `pid` de quem enviou. `world-state`,
 `goal-state` e `room-close` vindos de cliente são **recusados**
 (`server-authoritative`): mundo e meta são do servidor.
 
-- `catch`: `copies` ou `n2` (inteiro 1–4) conta na meta coletiva **uma vez
-  por `eid`**; retransmitido aos outros + `goal-state` oficial para todos.
+- `catch`: campos `fish` (nome) e/ou `fishId`, `rarity`, `kg`, `copies`/`n2`
+  (inteiro 1–4), `mut` (nome da mutação ou `""`), `x`, `y`, `v` (1=Vertigo) e
+  opcionais `value`, `region`. Validado contra as 218 espécies (ver §7);
+  aceito, conta na meta coletiva **uma vez por `eid`** e é retransmitido aos
+  outros (com `fishId`/`rarity`/`region` canônicos da espécie) + `goal-state`
+  oficial para todos. Rejeitado: `{t:"error", code:"catch-rejected",
+  kind:"catch-rejected", eid, reason, message}` só p/ o remetente, sem
+  retransmitir/contar/consumir o `eid`. `reason` ∈ `invalid-copies`,
+  `missing-species`, `unknown-species`, `species-mismatch`,
+  `invalid-rarity`, `rarity-mismatch`, `invalid-mutation`, `invalid-kg`,
+  `kg-out-of-range`, `invalid-value`, `value-out-of-range`, `invalid-region`,
+  `region-mismatch`, `serpente-invalid`, `event-species-invalid`,
+  `invalid-position`, `position-mismatch`, `catch-too-fast`,
+  `catch-rate-limited`.
 - `trade-*` exige `to` válido (pid **ou** sessionId) e `tid`. O pedido é
   entregue ao destinatário; a partir do aceite o **servidor guarda o estado**
   e transmite `trade-state {tid, status, a, b, peer, offers:{pid:items},
@@ -327,7 +390,7 @@ O `from` oficial é sempre o `pid` de quem enviou. `world-state`,
 
 | Mensagem | Campos |
 |---|---|
-| `welcome` | `pid`, `room`, `worldId`, `serverTs`, `rev`, `world`, `players[]` (snapshot completo, **inclui você**), `goal` |
+| `welcome` | `pid`, `room`, `worldId`, `sessionToken?`, `serverTs`, `rev`, `world`, `players[]` (snapshot completo, **inclui você**), `goal` — `sessionToken` só vem quando emitido/rotacionado neste `hello`: guarde e mande como `stok` no próximo |
 | `player-join` | `player` (snapshot) |
 | `player-leave` | `pid`, `sessionId`, `cid` |
 | `player-state` | `player` (snapshot validado), `serverTs` — também avisa `stale:true`/`presence:"reconnecting"` quando alguém cai e entra em grace (20s) |
@@ -335,7 +398,7 @@ O `from` oficial é sempre o `pid` de quem enviou. `world-state`,
 | `chat` | `from` (pid), `sessionId`, `name`, `text`, `mid`, `serverTs` |
 | `event` | `kind`, `eid`, `from` (pid), `fromSessionId`, `name`, `serverTs`, `...dados originais`. Do servidor (`from:"server"`): `goal-state`, `trade-state`, `trade-commit`, `trade-abort`, `neon-death` |
 | `pong` | `ts` (o seu), `serverTs` |
-| `error` | `code`, `message` — códigos: `invalid-room`, `invalid-pid`, `already-joined`, `room-full`, `session-in-use`, `session-replaced`, `not-joined`, `rate-limited`, `unknown-event`, `invalid-eid`, `invalid-event`, `player-not-found`, `player-unavailable`, `server-authoritative`, `test-event-disabled`, `whirlpool-active`, `event-active`, `not-night`, `aurora-active`, `unknown-message`, `chat-filtered`, `name-filtered`, `serpente-invalid`, `trade-item-forbidden`, `trade-busy`, `trade-not-found`, `trade-not-active`, `trade-closed`, `trade-version-mismatch` |
+| `error` | `code`, `message` — códigos: `invalid-room`, `invalid-pid`, `already-joined`, `room-full`, `session-in-use`, `session-replaced`, `not-joined`, `rate-limited`, `unknown-event`, `invalid-eid`, `invalid-event`, `player-not-found`, `player-unavailable`, `server-authoritative`, `test-event-disabled`, `whirlpool-active`, `event-active`, `not-night`, `aurora-active`, `unknown-message`, `chat-filtered`, `name-filtered`, `serpente-invalid`, `trade-item-forbidden`, `trade-item-invalid`, `trade-busy`, `trade-not-found`, `trade-not-active`, `trade-closed`, `trade-version-mismatch`, `session-token-invalid` (fecha 4003), `catch-rejected` (com `reason`) |
 
 **Snapshot de jogador** (`players[]`, `player-join`, `player-state`) — todos
 os campos que o cliente envia no `state` e consome na renderização remota:
@@ -407,7 +470,10 @@ equipamento informado, `rod`/`lastRod`/`suit` são `""`, `boat`/`mask`/`tank`/
 - Taxas: `state` 30/s, `chat` 3/3s, `event` 30/5s, totem/teste limitados,
   teto geral de 60 mensagens/s por conexão. Sala cheia (padrão 32, incluindo
   quem está reconectando) recusa com `room-full`; reconectar não é barrado.
-- Sessão: mesmo `pid` = uma identidade. Reconectar substitui o socket antigo
+- Sessão: mesmo `pid` + `stok` válido = uma identidade (token rotaciona a
+  cada `hello` aceito, graça de 60s p/ o anterior; `pid` conhecido sem
+  `stok` válido fecha com 4003 sem derrubar a sessão legítima). Reconectar
+  substitui o socket antigo
   (avisado com `session-replaced`, fechado com código 4001, sem voz e sem
   remover a nova ao fechar), cancela o grace e não anuncia saída/entrada.
   Trocas demais seguidas (duas abas brigando) são recusadas com
@@ -446,26 +512,32 @@ aberto). Handshake sem `Origin` (cliente não-navegador) é aceito por padrão;
 ### Health check
 
 `GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
-`"version":"17.1.0","rooms":N,"players":M,"online":X,"reconnecting":Y,`
-`"connections":C,"uptime":segundos}` — `players` inclui quem está no grace;
-`online`/`reconnecting` distinguem os dois estados.
+`"version":"17.2.0","rooms":N,"players":M,"online":X,"reconnecting":Y,`
+`"connections":C,"persistence":{"enabled":true,"lastSaveAt":epochMs|null,`
+`"restored":bool,"pathConfigured":bool},"uptime":segundos}` — `players`
+inclui quem está no grace; `online`/`reconnecting` distinguem os dois
+estados. `persistence` nunca expõe caminho nem conteúdo do snapshot.
 
 ---
 
 ## 9. Limites honestos (leia antes de divulgar)
 
-- **Tudo em memória, um processo só.** Reiniciar o servidor (deploy, queda,
-  plano grátis dormindo) apaga salas, mundos e metas. O save dos jogadores
-  **não** é afetado (fica no aparelho). **Não rode mais de uma instância/
-  réplica** — cada uma teria seus próprios mundos e os jogadores se
-  separariam sem perceber.
-- **Sem autenticação.** O `pid` é a identidade: quem souber o código da sala
-  entra; quem souber o `pid` de alguém pode se passar por ele naquela sala.
-  Para jogar entre amigos com código de sala "secreto", está ótimo; não é um
-  sistema anti-cheat nem serve para ranking público.
-- **Capturas são declaradas pelo cliente.** O servidor valida formato, taxa,
-  duplicidade e a janela da Serpente, mas não simula a pescaria — um cliente
-  modificado pode inventar captura comum para a meta/chat.
+- **Um processo só, snapshot em arquivo.** O estado (salas/mundo/meta/
+  tokens/trocas) é salvo em `OO_STATE_FILE` e restaurado no boot, mas
+  **não rode mais de uma instância/réplica** — cada uma teria seus próprios
+  mundos e o mesmo arquivo seria sobrescrito. No Render free o disco é
+  efêmero: deploy/restart apaga o snapshot (disco persistente pago ou
+  webhook resolvem; o webhook só envia, não restaura sozinho).
+- **Autenticação = token de sessão, sem conta/senha.** Quem souber o código
+  da sala entra com o próprio `pid`; se passar pelo `pid` de outro exige o
+  token dele. Mas quem reivindica um `pid` primeiro (servidor sem estado)
+  fica dono, token vazado vale até a próxima rotação e perder o token =
+  perder o `pid`. Não é sistema de contas nem serve p/ ranking público.
+- **Capturas são declaradas pelo cliente.** O servidor valida espécie,
+  raridade, kg, valor, região/evento/Serpente, posição e taxa contra a
+  tabela das 218 espécies, mas não simula a pescaria — um cliente
+  modificado ainda pode declarar uma captura *plausível* que não aconteceu
+  (dentro dos limites de taxa) para a meta/chat.
 - **Troca não prova posse.** O escrow garante o protocolo (ofertas guardadas,
   confirmações na mesma versão, commit atômico/idempotente, auditoria,
   varas proibidas), mas o inventário vive no cliente: um cliente modificado

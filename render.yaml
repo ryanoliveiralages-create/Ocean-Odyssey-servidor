@@ -14,3 +14,8 @@ services:
       # Origem do jogo publicado (troque se o endereço do jogo mudar).
       - key: ALLOWED_ORIGINS
         value: "https://ryanoliveiralages-create.github.io"
+      # v17.2 persistência: no plano free o disco é efêmero e o snapshot
+      # (./oo-state.json) some em deploy/restart. Com disco persistente,
+      # descomente e aponte p/ o mount (ex.: /data/oo-state.json).
+      # - key: OO_STATE_FILE
+      #   value: /data/oo-state.json

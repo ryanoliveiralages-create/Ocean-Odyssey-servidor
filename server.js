@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v17.1.0)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v17.2.0)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -22,8 +22,11 @@
  * Protocolo completo documentado no README.md.
  */
 const http = require('http');
+const https = require('https');
+const fs = require('fs');
+const path = require('path');
 const crypto = require('crypto');
-const VERSION = '17.1.0';
+const VERSION = '17.2.0';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -67,7 +70,23 @@ const CFG = {
   tradeTimeoutSec: envNum('OO_TRADE_TIMEOUT_SEC', 180),
   tradeCommitKeepSec: envNum('OO_TRADE_COMMIT_KEEP_SEC', 600),
   requireOrigin: process.env.OO_REQUIRE_ORIGIN === '1',
+  // v17.2 segurança/persistência
+  tokenGraceSec: envNum('OO_TOKEN_GRACE_SEC', 60),
+  catchMinIntervalMs: envNum('OO_CATCH_MIN_INTERVAL_MS', 1500),
+  catchMaxPerMinute: envNum('OO_CATCH_MAX_PER_MINUTE', 20),
+  stateSaveSec: envNum('OO_STATE_SAVE_SEC', 15),
+  stateWebhookUrl: process.env.OO_STATE_WEBHOOK_URL || '',
+  stateWebhookSecret: process.env.OO_STATE_WEBHOOK_SECRET || '',
+  restoredRoomTtlSec: envNum('OO_RESTORED_ROOM_TTL_SEC', 7 * 86400),
 };
+// OO_STATE_FILE: caminho do snapshot (padrão ./oo-state.json, relativo ao
+// diretório de trabalho); 'off'/'0'/'false' desliga a persistência.
+CFG.stateEnabled = !['off', '0', 'false'].includes(
+  String(process.env.OO_STATE_FILE || '').toLowerCase());
+CFG.statePathConfigured = CFG.stateEnabled &&
+  process.env.OO_STATE_FILE !== undefined && process.env.OO_STATE_FILE !== '';
+CFG.stateFile = path.resolve(CFG.statePathConfigured
+  ? process.env.OO_STATE_FILE : './oo-state.json');
 // Origens (Origin do navegador) permitidas no handshake WebSocket.
 // ALLOWED_ORIGINS (ou OO_ALLOWED_ORIGINS) substitui o padrão: lista separada
 // por vírgula de origens exatas (ex.: https://usuario.github.io), com suporte
@@ -165,6 +184,308 @@ function loadAnchors() {
   return DEFAULT_ANCHORS;
 }
 const ANCHORS = loadAnchors();
+
+// ------------------------------------------- espécies (validação de captura)
+// v17.2: tabela mínima das 218 espécies do cliente v17.1.2
+// [id, nome, raridade, região, minKg, maxKg, valorBase, evento|null].
+// Serve p/ validar captura/troca no servidor (espécie existe, raridade
+// bate, kg/valor plausíveis, região/Vertigo/evento plausíveis).
+// Se o cliente ganhar espécies novas, esta tabela precisa acompanhar —
+// espécie desconhecida é REJEITADA (catch-rejected/unknown-species),
+// nunca aceita em silêncio. Limite honesto: isto valida plausibilidade,
+// não prova que a pescaria aconteceu (o minigame roda no cliente).
+const SPECIES_ROWS = [
+  ["fish_1","Bota Velha","Lixo","porto",1.0,3.0,14,null],["fish_2","Lata Enferrujada","Lixo","porto",0.5,2.0,12,null],
+  ["fish_3","Sardinha Azul","Comum","porto",0.3,1.8,32,null],["fish_4","Manjuba Prateada","Comum","porto",0.2,1.2,28,null],
+  ["fish_5","Robalo Costeiro","Comum","porto",1.5,8.5,50,null],["fish_6","Tainha Saltadora","Comum","porto",1.0,5.2,42,null],
+  ["fish_7","Pargo Rosado","Incomum","porto",2.0,12.0,95,null],["fish_8","Linguado da Areia","Incomum","porto",1.2,7.5,86,null],
+  ["fish_9","Garoupa do Cais","Raro","porto",5.0,28.0,210,null],["fish_10","Dourado do Porto","MuitoRaro","porto",8.0,36.0,410,null],
+  ["fish_11","Peixe-Galo Real","Epico","porto",6.0,24.0,760,null],["fish_12","Guardião do Farol","Lendario","porto",35.0,140.0,1950,null],
+  ["fish_13","Soberano da Baía Inicial","Mitico","porto",90.0,320.0,4500,null],["fish_14","Coco Flutuante","Lixo","palmeiras",1.0,3.0,16,null],
+  ["fish_15","Peixe-Palhaço","Comum","palmeiras",0.2,0.9,38,null],["fish_16","Donzela Azul","Comum","palmeiras",0.1,0.7,34,null],
+  ["fish_17","Peixe-Borboleta","Comum","palmeiras",0.3,1.4,40,null],["fish_18","Cirurgião-Patela","Incomum","palmeiras",0.6,2.8,100,null],
+  ["fish_19","Peixe-Papagaio","Incomum","palmeiras",2.0,11.0,115,null],["fish_20","Barracuda Tropical","Raro","palmeiras",6.0,32.0,240,null],
+  ["fish_21","Atum Dourado","Raro","palmeiras",18.0,95.0,280,null],["fish_22","Peixe-Espada","MuitoRaro","palmeiras",45.0,210.0,520,null],
+  ["fish_23","Manta Tropical","Epico","palmeiras",120.0,480.0,940,null],["fish_24","Marlim Azul Imperial","Lendario","palmeiras",180.0,650.0,2250,null],
+  ["fish_25","Fênix das Marés","Mitico","palmeiras",110.0,390.0,5100,null],["fish_26","Espírito do Coqueiral","Exotico","palmeiras",85.0,290.0,8600,null],
+  ["fish_27","Concha Quebrada","Lixo","recife",0.2,1.0,16,null],["fish_28","Góbio Neon","Comum","recife",0.1,0.5,38,null],
+  ["fish_29","Peixe-Mandarim","Comum","recife",0.2,0.8,45,null],["fish_30","Bodião Arco-Íris","Comum","recife",0.5,2.4,44,null],
+  ["fish_31","Cavalo-Marinho Dourado","Incomum","recife",0.1,0.6,125,null],["fish_32","Peixe-Leão Listado","Incomum","recife",0.8,3.5,135,null],
+  ["fish_33","Polvo Mímico","Raro","recife",2.5,14.0,265,null],["fish_34","Tubarão de Recife","Raro","recife",25.0,110.0,310,null],
+  ["fish_35","Moreia Esmeralda","MuitoRaro","recife",8.0,34.0,550,null],["fish_36","Dragão-Folha Rubi","Epico","recife",1.5,6.0,1020,null],
+  ["fish_37","Tartaruga Prismática","Lendario","recife",140.0,420.0,2450,null],["fish_38","Serpente de Coral Divina","Mitico","recife",95.0,310.0,5400,null],
+  ["fish_39","Avatar dos Corais","Secreto","recife",220.0,780.0,15200,null],["fish_40","Tábua Podre","Lixo","naufragios",2.0,8.0,18,null],
+  ["fish_41","Âncora Enferrujada","Lixo","naufragios",15.0,45.0,38,null],["fish_42","Caranguejo de Casco","Comum","naufragios",0.8,4.0,48,null],
+  ["fish_43","Peixe-Pedra","Comum","naufragios",1.2,5.5,52,null],["fish_44","Congro Sombrio","Incomum","naufragios",4.0,22.0,118,null],
+  ["fish_45","Baiacu Espinhoso","Incomum","naufragios",1.5,7.0,126,null],["fish_46","Tubarão-Martelo","Raro","naufragios",65.0,260.0,330,null],
+  ["fish_47","Lula Corsária","MuitoRaro","naufragios",18.0,75.0,590,null],["fish_48","Enguia Elétrica do Porão","Epico","naufragios",22.0,88.0,1120,null],
+  ["fish_49","Kraken Jovem","Lendario","naufragios",320.0,1200.0,2750,null],["fish_50","Galeão Vivo","Mitico","naufragios",800.0,2500.0,5900,null],
+  ["fish_51","Capitão Amaldiçoado","Exotico","naufragios",140.0,460.0,9800,null],["fish_52","Tesouro Vivo de Barba-Negra","Secreto","naufragios",450.0,1500.0,16800,null],
+  ["fish_53","Pedra-Pomes","Lixo","vulcanica",0.5,2.5,22,null],["fish_54","Sardinha de Cinzas","Comum","vulcanica",0.4,2.0,62,null],
+  ["fish_55","Caranguejo de Basalto","Comum","vulcanica",1.5,6.5,68,null],["fish_56","Peixe-Brasa","Incomum","vulcanica",1.2,5.8,155,null],
+  ["fish_57","Carpa Vulcânica","Incomum","vulcanica",3.0,14.0,170,null],["fish_58","Enguia Incandescente","Raro","vulcanica",9.0,42.0,380,null],
+  ["fish_59","Peixe de Magma","MuitoRaro","vulcanica",25.0,110.0,720,null],["fish_60","Salamandra de Lava","Epico","vulcanica",40.0,165.0,1350,null],
+  ["fish_61","Tubarão Obsidiana","Lendario","vulcanica",210.0,820.0,3100,null],["fish_62","Serpente Magmática","Mitico","vulcanica",480.0,1650.0,6700,null],
+  ["fish_63","Fênix Abissal de Fogo","Exotico","vulcanica",350.0,1200.0,11200,null],["fish_64","Colosso de Magma","Exotico","vulcanica",950.0,3200.0,12500,null],
+  ["fish_65","Coração do Vulcão","Secreto","vulcanica",1500.0,4800.0,19200,null],["fish_66","Bloco de Gelo Sujo","Lixo","glacial",3.0,10.0,22,null],
+  ["fish_67","Arenque Ártico","Comum","glacial",0.4,2.2,60,null],["fish_68","Bacalhau Polar","Comum","glacial",3.0,18.0,68,null],
+  ["fish_69","Truta Congelada","Incomum","glacial",2.2,11.0,155,null],["fish_70","Salmão Boreal","Incomum","glacial",4.5,22.0,170,null],
+  ["fish_71","Peixe-Lobo Glacial","Raro","glacial",12.0,48.0,370,null],["fish_72","Peixe de Cristal Polar","MuitoRaro","glacial",8.0,34.0,710,null],
+  ["fish_73","Narval Ártico","Epico","glacial",180.0,680.0,1390,null],["fish_74","Tubarão Branco Polar","Lendario","glacial",420.0,1550.0,3250,null],
+  ["fish_75","Baleia Beluga Ancestral","Mitico","glacial",850.0,2800.0,6900,null],["fish_76","Serpente da Aurora Boreal","Exotico","glacial",520.0,1800.0,11600,null],
+  ["fish_77","Titã de Permafrost","Exotico","glacial",1200.0,4100.0,12900,null],["fish_78","Imperador do Zero Absoluto","Secreto","glacial",1800.0,5500.0,19800,null],
+  ["fish_79","Raiz Subaquática","Lixo","submersa",1.0,4.5,20,null],["fish_80","Tetra Esmeralda","Comum","submersa",0.1,0.6,56,null],
+  ["fish_81","Bagre de Musgo","Comum","submersa",2.5,14.0,64,null],["fish_82","Acará Bandeira Selvagem","Incomum","submersa",0.4,2.0,142,null],
+  ["fish_83","Piranha das Ruínas","Incomum","submersa",1.0,4.8,150,null],["fish_84","Pirarucu Esmeralda","Raro","submersa",45.0,190.0,360,null],
+  ["fish_85","Peixe-Folha Ancião","MuitoRaro","submersa",4.0,16.0,640,null],["fish_86","Enguia das Raízes","Epico","submersa",28.0,115.0,1250,null],
+  ["fish_87","Guardião Silvestre","Lendario","submersa",260.0,940.0,2950,null],["fish_88","Dragão Verde das Águas","Mitico","submersa",540.0,1850.0,6400,null],
+  ["fish_89","Ninfa da Floresta Submersa","Exotico","submersa",95.0,320.0,10600,null],["fish_90","Hidra Botânica","Exotico","submersa",780.0,2600.0,12000,null],
+  ["fish_91","Semente Primordial Viva","Secreto","submersa",600.0,2100.0,18200,null],["fish_92","Fragmento Opaco","Lixo","cristalina",0.5,2.0,24,null],
+  ["fish_93","Tetra de Quartzo","Comum","cristalina",0.2,0.9,72,null],["fish_94","Peixe-Cego Albino","Comum","cristalina",0.5,2.5,68,null],
+  ["fish_95","Carpa Ametista","Incomum","cristalina",2.5,12.0,180,null],["fish_96","Bagre Prismático","Incomum","cristalina",4.0,19.0,190,null],
+  ["fish_97","Salamandra de Safira","Raro","cristalina",6.0,28.0,410,null],["fish_98","Peixe-Espelho Arcano","MuitoRaro","cristalina",14.0,58.0,780,null],
+  ["fish_99","Enguia de Diamante","Epico","cristalina",32.0,130.0,1480,null],["fish_100","Golem Marinho de Cristal","Lendario","cristalina",380.0,1350.0,3400,null],
+  ["fish_101","Dragão de Quartzo","Mitico","cristalina",620.0,2100.0,7200,null],["fish_102","Entidade Geométrica","Exotico","cristalina",280.0,950.0,12200,null],
+  ["fish_103","Prisma Vivo","Exotico","cristalina",410.0,1400.0,12900,null],["fish_104","Núcleo Astral da Caverna","Secreto","cristalina",990.0,3400.0,21000,null],
+  ["fish_105","Vela Rasgada","Lixo","tempestades",1.5,6.0,26,null],["fish_106","Cavala Tempestuosa","Comum","tempestades",1.0,4.5,76,null],
+  ["fish_107","Peixe-Voador Elétrico","Comum","tempestades",0.8,3.5,80,null],["fish_108","Atum Trovão","Incomum","tempestades",22.0,105.0,195,null],
+  ["fish_109","Arraia Voltaica","Incomum","tempestades",18.0,82.0,205,null],["fish_110","Tubarão-Tigre das Ondas","Raro","tempestades",140.0,520.0,440,null],
+  ["fish_111","Peixe-Espada Relâmpago","MuitoRaro","tempestades",95.0,360.0,820,null],["fish_112","Leviatã da Tormenta","Epico","tempestades",450.0,1600.0,1620,null],
+  ["fish_113","Serpente dos Raios","Lendario","tempestades",680.0,2300.0,3650,null],["fish_114","Pássaro-Trovão Marinho","Mitico","tempestades",520.0,1750.0,7500,null],
+  ["fish_115","Ciclone Vivo","Exotico","tempestades",890.0,2900.0,13200,null],["fish_116","Senhor dos Furacões","Exotico","tempestades",1350.0,4400.0,14400,null],
+  ["fish_117","Ira Primordial dos Céus","Secreto","tempestades",2100.0,6800.0,22500,null],["fish_118","Detrito Abissal","Lixo","abismo",1.0,4.0,28,null],
+  ["fish_119","Peixe-Víbora","Comum","abismo",1.2,5.5,86,null],["fish_120","Peixe-Lanterna","Comum","abismo",0.8,3.8,90,null],
+  ["fish_121","Peixe-Ogro","Incomum","abismo",3.5,16.0,220,null],["fish_122","Tubarão-Duende","Incomum","abismo",45.0,190.0,235,null],
+  ["fish_123","Enguia das Sombras","Raro","abismo",28.0,120.0,480,null],["fish_124","Lula Vampira","MuitoRaro","abismo",35.0,145.0,900,null],
+  ["fish_125","Peixe-Remo Gigante","Epico","abismo",240.0,880.0,1750,null],["fish_126","Leviatã Jovem","Lendario","abismo",820.0,2800.0,4000,null],
+  ["fish_127","Serpente Abissal","Mitico","abismo",1250.0,4200.0,8100,null],["fish_128","Guardião do Vazio","Exotico","abismo",1650.0,5400.0,14000,null],
+  ["fish_129","Lula Colossal do Abismo","Exotico","abismo",2200.0,7200.0,15400,null],["fish_130","Devorador do Abismo Eterno","Secreto","abismo",3200.0,9800.0,25000,null],
+  ["fish_131","Ectoplasma Frio","Lixo","fantasma",0.2,1.0,30,null],["fish_132","Peixe-Esqueleto","Comum","fantasma",1.0,4.5,88,null],
+  ["fish_133","Água-Viva Fantasma","Comum","fantasma",0.6,3.0,92,null],["fish_134","Carpa Espectral","Incomum","fantasma",3.0,14.0,225,null],
+  ["fish_135","Raia Etérea","Incomum","fantasma",15.0,65.0,240,null],["fish_136","Tubarão Espectral","Raro","fantasma",120.0,450.0,500,null],
+  ["fish_137","Banshee das Marés","MuitoRaro","fantasma",45.0,175.0,950,null],["fish_138","Dragão Ósseo Marinho","Epico","fantasma",360.0,1280.0,1820,null],
+  ["fish_139","Fantasma das Marés","Lendario","fantasma",490.0,1680.0,4300,null],["fish_140","Baleia Fantasma Astral","Mitico","fantasma",1400.0,4600.0,8500,null],
+  ["fish_141","Ceifador dos Mares","Exotico","fantasma",750.0,2500.0,14800,null],["fish_142","Espectro do Eclipse","Exotico","fantasma",920.0,3100.0,15900,null],
+  ["fish_143","Alma Eterna do Oceano","Secreto","fantasma",1900.0,6200.0,26500,null],["fish_144","Relíquia Quebrada","Lixo","santuario",1.0,5.0,34,null],
+  ["fish_145","Peixe-Sacerdote","Comum","santuario",1.5,7.0,100,null],["fish_146","Carpa Imperial Dourada","Comum","santuario",3.0,15.0,110,null],
+  ["fish_147","Esturjão Real","Incomum","santuario",35.0,150.0,260,null],["fish_148","Peixe-Sol Divino","Incomum","santuario",60.0,240.0,280,null],
+  ["fish_149","Quimera do Templo","Raro","santuario",55.0,210.0,560,null],["fish_150","Dragão Marinho","MuitoRaro","santuario",180.0,690.0,1100,null],
+  ["fish_151","Guardião do Santuário","Epico","santuario",520.0,1850.0,2050,null],["fish_152","Baleia Celestial","Lendario","santuario",1800.0,5900.0,4800,null],
+  ["fish_153","Kraken Ancestral","Mitico","santuario",2400.0,7800.0,9200,null],["fish_154","Devorador de Estrelas","Exotico","santuario",2900.0,9200.0,17200,null],
+  ["fish_155","Leviatã Primordial","Exotico","santuario",3800.0,12000.0,19000,null],["fish_156","Deus dos Oceanos — Thalassor","Secreto","santuario",5000.0,16000.0,32000,null],
+  ["fish_157","Peixe-Lanterna Abissal","Comum","vertigo",1.4,6.2,240,null],["fish_158","Peixe das Fendas","Comum","vertigo",2.0,9.5,260,null],
+  ["fish_159","Caranguejo Espectral","Incomum","vertigo",3.5,16.0,520,null],["fish_160","Peixe-Fantasma","Incomum","vertigo",1.8,8.4,560,null],
+  ["fish_161","Enguia de Cristal","Raro","vertigo",14.0,58.0,1150,null],["fish_162","Lula das Profundezas","Raro","vertigo",22.0,88.0,1280,null],
+  ["fish_163","Medusa Prismática","MuitoRaro","vertigo",8.0,32.0,2450,null],["fish_164","Tubarão Cego","MuitoRaro","vertigo",165.0,620.0,2750,null],
+  ["fish_165","Peixe-Rúnico","Epico","vertigo",28.0,115.0,5100,null],["fish_166","Raia do Abismo","Epico","vertigo",240.0,890.0,5600,null],
+  ["fish_167","Serpente Submersa","Lendario","vertigo",640.0,2100.0,11800,null],["fish_168","Polvo de Vertigo","Lendario","vertigo",480.0,1650.0,12600,null],
+  ["fish_169","Leviatã Juvenil","Mitico","vertigo",1450.0,4600.0,24500,null],["fish_170","Guardião das Profundezas","Exotico","vertigo",2200.0,7200.0,42000,null],
+  ["fish_171","Eco Primordial de Vertigo","Exotico","vertigo",1850.0,5900.0,46000,null],["fish_172","Coração do Abismo","Secreto","vertigo",3600.0,11500.0,78000,null],
+  ["serpente_ancia","Serpente Anciã de Vertigo","Secreto","vertigo",180.0,900.0,95000,null],["fish_174","Moeda de Oricalco","Lixo","atlantida",0.4,1.5,85,null],
+  ["fish_175","Peixe-Coluna Dourado","Comum","atlantida",1.5,7.0,320,null],["fish_176","Carpa de Oricalco","Incomum","atlantida",4.0,18.0,680,null],
+  ["fish_177","Tartaruga do Templo","Raro","atlantida",85.0,310.0,1550,null],["fish_178","Sentinela de Cristal Azul","MuitoRaro","atlantida",65.0,240.0,3200,null],
+  ["fish_179","Serpente Real de Atlântida","Epico","atlantida",380.0,1350.0,6800,null],["fish_180","Celacanto Ancestral","Lendario","atlantida",190.0,680.0,15200,null],
+  ["fish_181","Dunkleosteus Blindado","Mitico","atlantida",1600.0,4900.0,31000,null],["fish_182","Titã de Poseidon","Exotico","atlantida",2900.0,8800.0,54000,null],
+  ["fish_183","Relíquia Viva de Atlântida","Reliquia","atlantida",4200.0,12500.0,115000,null],["fish_184","Pena de Nuvem","Lixo","celestial",0.1,0.5,95,null],
+  ["fish_185","Andorinha das Nuvens","Comum","celestial",0.5,2.5,360,null],["fish_186","Koi Celestial","Incomum","celestial",3.0,13.0,780,null],
+  ["fish_187","Arraia Solar Alada","Raro","celestial",55.0,210.0,1780,null],["fish_188","Peixe-Remo Astral","MuitoRaro","celestial",310.0,1100.0,3650,null],
+  ["fish_189","Grifo Marinho","Epico","celestial",420.0,1480.0,7600,null],["fish_190","Plesiossauro Celeste","Lendario","celestial",1450.0,4600.0,16800,null],
+  ["fish_191","Baleia das Estrelas","Mitico","celestial",2600.0,8200.0,34500,null],["fish_192","Serafim Oceânico","Exotico","celestial",1900.0,6100.0,59000,null],
+  ["fish_193","Coroa Astral dos Céus","Reliquia","celestial",3800.0,11800.0,128000,null],["fish_194","Escória de Obsidiana","Lixo","fenda_vulc",1.2,4.5,90,null],
+  ["fish_195","Peixe-Brasa Abissal","Comum","fenda_vulc",1.0,4.8,350,null],["fish_196","Caranguejo Hidrotermal","Incomum","fenda_vulc",4.5,19.0,740,null],
+  ["fish_197","Enguia de Magma","Raro","fenda_vulc",24.0,96.0,1690,null],["fish_198","Tubarão-Cinza Vulcânico","MuitoRaro","fenda_vulc",280.0,980.0,3500,null],
+  ["fish_199","Hidra de Basalto","Epico","fenda_vulc",620.0,2100.0,7300,null],["fish_200","Megalodonte Ígneo","Lendario","fenda_vulc",2800.0,9200.0,17500,null],
+  ["fish_201","Leviatã da Fenda","Mitico","fenda_vulc",3600.0,11400.0,35500,null],["fish_202","Fênix do Manto Terrestre","Exotico","fenda_vulc",2400.0,7600.0,61000,null],
+  ["fish_203","Núcleo Primordial de Magma","Reliquia","fenda_vulc",4800.0,14500.0,132000,null],["fish_204","Corrente Enferrujada","Lixo","cemiterio",3.0,12.0,80,null],
+  ["fish_205","Peixe-Lanterna Espectral","Comum","cemiterio",0.9,4.0,310,null],["fish_206","Polvo dos Destroços","Incomum","cemiterio",6.0,26.0,660,null],
+  ["fish_207","Tubarão-Fantasma das Âncoras","Raro","cemiterio",160.0,580.0,1520,null],["fish_208","Arraia Amaldiçoada","MuitoRaro","cemiterio",110.0,410.0,3150,null],
+  ["fish_209","Mosasaurus das Sombras","Epico","cemiterio",1900.0,6400.0,6900,null],["fish_210","Kraken dos Naufrágios","Lendario","cemiterio",2500.0,8100.0,15800,null],
+  ["fish_211","Leviatã Espectral","Mitico","cemiterio",3300.0,10500.0,32500,null],["fish_212","Capitão do Holandês Voador","Exotico","cemiterio",1500.0,4900.0,56000,null],
+  ["fish_213","Bússola Eterna do Abismo","Reliquia","cemiterio",2900.0,9200.0,120000,null],["evento_cardume","Peixe-Rei do Cardume","Lendario","eventos",35.0,160.0,2400,"cardume"],
+  ["evento_isonade","Isonade","Mitico","eventos",220.0,980.0,6800,"redemoinho"],["evento_bioluminescente","Lula Neon Abissal","Lendario","eventos",12.0,68.0,2900,"bioluminescente"],
+  ["evento_criatura_rara","Leviatã Errante","Exotico","eventos",420.0,1650.0,11800,"criatura_rara"],["relic_encantada","Relíquia Encantada","Reliquia","porto",21.0,21.0,50000,null],
+];
+const RARITIES = new Set(['Lixo', 'Comum', 'Incomum', 'Raro', 'MuitoRaro',
+  'Epico', 'Lendario', 'Mitico', 'Exotico', 'Secreto', 'Reliquia']);
+const SPECIES = SPECIES_ROWS.map(r => ({ id: r[0], name: r[1], rarity: r[2],
+  region: r[3], minKg: r[4], maxKg: r[5], baseValue: r[6], eventId: r[7] }));
+const SPECIES_BY_ID = new Map(SPECIES.map(s => [s.id, s]));
+const normSpeciesName = n => String(n || '').toLowerCase()
+  .normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+const SPECIES_BY_NAME = new Map(SPECIES.map(s => [normSpeciesName(s.name), s]));
+// nome da mutação (como o cliente anuncia em `mut`) -> multiplicador de valor
+const MUTATION_MULT = { '': 1, Normal: 1, Brilhante: 1.5, Shiny: 1.8,
+  Sparkling: 2.4, Dourado: 2.2, Albino: 2.0, Darkened: 2.6, Cristalino: 2.6,
+  Electric: 3.0, Congelado: 3.2, Translucent: 3.4, Flamejante: 3.5,
+  Purified: 3.8, Espectral: 4.2, Chaotic: 4.5, Sombrio: 4.8, Perolado: 5.4,
+  Sanguine: 5.5, Celestial: 6.2, Atlante: 6.5, 'Cósmico': 7.5, Estelar: 8.2,
+  Abyssal: 9.0, Ancestral: 12.0, Hexed: 3.0 };
+const KNOWN_REGIONS = new Set([...ANCHORS.map(a => a.id), 'vertigo', 'eventos']);
+function lookupSpecies(fishId, fishName) {
+  if (fishId) return SPECIES_BY_ID.get(fishId) || null;
+  if (fishName) return SPECIES_BY_NAME.get(normSpeciesName(fishName)) || null;
+  return null;
+}
+// Valida um evento catch. Retorna {data} saneado ou {reason, message}.
+// NÃO registra taxa nem marca dedupe: quem chama só registra se aceitar.
+function validateCatch(msg, room, player, t) {
+  const reject = (reason, message) => ({ reason, message });
+  const rawCopies = msg.copies !== undefined ? msg.copies : msg.n2;
+  const copies = rawCopies === undefined ? 1 : Number(rawCopies);
+  if (!Number.isInteger(copies) || copies < 1 || copies > 4) {
+    return reject('invalid-copies', 'catch: copies/n2 deve ser inteiro de 1 a 4.');
+  }
+  const fishId = cleanIdStr(msg.fishId, 48);
+  if (msg.fishId !== undefined && msg.fishId !== null && msg.fishId !== '' && !fishId) {
+    return reject('unknown-species', 'catch: fishId inválido.');
+  }
+  let fishName = '';
+  if (msg.fish !== undefined && msg.fish !== null && msg.fish !== '') {
+    if (typeof msg.fish !== 'string' || !msg.fish.trim()) {
+      return reject('unknown-species', 'catch: fish deve ser o nome da espécie.');
+    }
+    fishName = cleanStr(msg.fish, 80, '');
+  }
+  if (!fishId && !fishName) {
+    return reject('missing-species', 'catch: informe fish (nome) e/ou fishId da espécie.');
+  }
+  const sp = lookupSpecies(fishId, fishName);
+  if (!sp) return reject('unknown-species', 'catch: espécie desconhecida do servidor.');
+  if (fishName && normSpeciesName(fishName) !== normSpeciesName(sp.name)) {
+    return reject('species-mismatch', 'catch: fish e fishId não são a mesma espécie.');
+  }
+  if (msg.rarity !== undefined && msg.rarity !== null && msg.rarity !== '') {
+    if (!RARITIES.has(msg.rarity)) {
+      return reject('invalid-rarity', 'catch: raridade desconhecida.');
+    }
+    if (msg.rarity !== sp.rarity) {
+      return reject('rarity-mismatch', 'catch: raridade não bate com a espécie.');
+    }
+  }
+  // mutação: nome conhecido ou vazio (cliente anuncia mut.name ou '')
+  let mut = '';
+  const mutPresent = msg.mut !== undefined || msg.mutation !== undefined;
+  const mutRaw = msg.mut !== undefined ? msg.mut : msg.mutation;
+  if (mutPresent && mutRaw !== null && mutRaw !== '') {
+    if (typeof mutRaw !== 'string' ||
+        !Object.prototype.hasOwnProperty.call(MUTATION_MULT, mutRaw.trim())) {
+      return reject('invalid-mutation', 'catch: mutação desconhecida.');
+    }
+    mut = mutRaw.trim();
+  }
+  const kg = Number(msg.kg);
+  if (msg.kg === undefined || msg.kg === null || !Number.isFinite(kg) || kg <= 0) {
+    return reject('invalid-kg', 'catch: kg deve ser número positivo.');
+  }
+  if (sp.id === 'relic_encantada') {
+    if (Math.abs(kg - 21) > 0.15) {
+      return reject('kg-out-of-range', 'catch: Relíquia Encantada pesa 21kg sempre.');
+    }
+    if (copies !== 1) {
+      return reject('invalid-copies', 'catch: Relíquia Encantada nunca duplica (copies=1).');
+    }
+  } else if (kg > sp.maxKg * 3 + 0.1) {
+    // teto do cliente é maxKg*3 (mutações/encantamentos de peso); o piso é
+    // frouxo de propósito: vara com maxKg baixo corta o peso p/ baixo.
+    return reject('kg-out-of-range', 'catch: kg acima do plausível p/ a espécie.');
+  }
+  let value;
+  const rawValue = msg.value !== undefined ? msg.value : msg.val;
+  if (rawValue !== undefined && rawValue !== null) {
+    value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) {
+      return reject('invalid-value', 'catch: value deve ser número >= 0.');
+    }
+    // valor = base * mutação * bônus de tamanho (<=~2.9) * vara/moedas;
+    // com mutação declarada o teto aperta; sem campo mut, teto geral 64x.
+    const cap = (mutPresent
+      ? sp.baseValue * (MUTATION_MULT[mut] || 1) * 4.6
+      : sp.baseValue * 64) * copies + 10;   // value pode vir por peixe ou total
+    if (value > cap) {
+      return reject('value-out-of-range', 'catch: value acima do plausível p/ a espécie/mutação.');
+    }
+    value = Math.round(value);
+  }
+  const v = msg.v === undefined ? undefined : bool01(msg.v);
+  const regionRaw = msg.region !== undefined ? msg.region : msg.regionId;
+  let region;
+  if (regionRaw !== undefined && regionRaw !== null && regionRaw !== '') {
+    region = cleanIdStr(regionRaw, 32);
+    if (!region || !KNOWN_REGIONS.has(region)) {
+      return reject('invalid-region', 'catch: região desconhecida.');
+    }
+    // Plausibilidade (não igualdade estrita): Wormhole traz peixe de outra
+    // região da superfície, mas Vertigo/evento são mundos separados.
+    if (sp.id !== 'relic_encantada') {
+      if ((region === 'vertigo') !== (sp.region === 'vertigo')) {
+        return reject('region-mismatch', 'catch: espécie de Vertigo só em Vertigo (e vice-versa).');
+      }
+      // 'eventos' x região da superfície não rejeita: o evento acontece
+      // perto de uma ilha e o cliente pode rotular dos dois jeitos; quem
+      // barra espécie exclusiva sem evento é a checagem de evento abaixo.
+    }
+  }
+  if (v !== undefined && sp.id !== 'relic_encantada') {
+    if ((v === 1) !== (sp.region === 'vertigo')) {
+      return reject('region-mismatch', 'catch: flag v (Vertigo) não bate com a espécie.');
+    }
+  }
+  // Serpente Anciã: só na janela ativa da Bolsa Fantasma (regra v16).
+  if (sp.id === 'serpente_ancia' && !ghostBagScheduleAt(t).active) {
+    return reject('serpente-invalid',
+      'A Serpente Anciã só pode ser capturada com a Bolsa Fantasma ativa.');
+  }
+  // Espécies exclusivas de evento oceânico: evento correspondente ativo
+  // (ou encerrado há <=120s — o minigame pode terminar depois do evento).
+  if (sp.region === 'eventos') {
+    const activeOk = room.ev && room.ev.defId === sp.eventId;
+    const recentOk = room.lastEv && room.lastEv.defId === sp.eventId &&
+      t - room.lastEv.endedAt <= 120000;
+    if (!activeOk && !recentOk) {
+      return reject('event-species-invalid',
+        'catch: espécie exclusiva de evento sem o evento correspondente ativo.');
+    }
+    if (activeOk && Number.isFinite(Number(msg.x)) && Number.isFinite(Number(msg.y)) &&
+        msg.x !== undefined && msg.y !== undefined &&
+        Math.hypot(Number(msg.x) - room.ev.x, Number(msg.y) - room.ev.y) > 1200) {
+      return reject('position-mismatch', 'catch: posição longe demais do evento.');
+    }
+  }
+  let x, y;
+  if (msg.x !== undefined && msg.x !== null) {
+    if (!Number.isFinite(Number(msg.x))) return reject('invalid-position', 'catch: x inválido.');
+    x = clamp(Math.round(Number(msg.x)), -COORD_LIMIT, COORD_LIMIT);
+  }
+  if (msg.y !== undefined && msg.y !== null) {
+    if (!Number.isFinite(Number(msg.y))) return reject('invalid-position', 'catch: y inválido.');
+    y = clamp(Math.round(Number(msg.y)), -COORD_LIMIT, COORD_LIMIT);
+  }
+  if (x !== undefined && y !== undefined && player.hasState &&
+      (v === undefined || v === player.vertigo) &&
+      Math.hypot(x - player.x, y - player.y) > 1500) {
+    return reject('position-mismatch',
+      'catch: posição da captura longe demais da presença validada.');
+  }
+  // Taxa: intervalo mínimo entre capturas aceitas + teto por minuto.
+  // (Pescar de verdade leva cast+espera+minigame; isto barra spam/injeção.)
+  if (CFG.catchMinIntervalMs > 0 && player.lastCatchAt &&
+      t - player.lastCatchAt < CFG.catchMinIntervalMs) {
+    return reject('catch-too-fast', 'catch: capturas rápidas demais seguidas.');
+  }
+  const stamps = player.rate.catch.filter(ts => t - ts < 60000);
+  if (stamps.length >= CFG.catchMaxPerMinute) {
+    return reject('catch-rate-limited', 'catch: capturas demais no último minuto.');
+  }
+  const data = { copies, n2: copies, fish: sp.name, fishId: sp.id,
+                 rarity: sp.rarity, region: sp.region, mut,
+                 kg: Math.round(kg * 10) / 10 };
+  if (value !== undefined) data.value = value;
+  if (x !== undefined) data.x = x;
+  if (y !== undefined) data.y = y;
+  if (v !== undefined) data.v = v;
+  return { data };
+}
+
 
 // ------------------------------------------------- criatura itinerante
 // v17.1: UMA criatura compartilhada por sala, simulada pelo servidor
@@ -692,6 +1013,9 @@ class Conn {
 
 // ------------------------------------------------------------------ salas
 const rooms = new Map();   // roomId -> Room
+const sessionTokens = new Map();  // pid -> {hash, prevHash, prevUntil, ...} (v17.2)
+const bans = new Set();    // reservado: persistido, ainda sem sistema de ban
+const mutes = new Set();   // reservado: persistido, ainda sem sistema de mute
 const startedAt = now();
 
 class Room {
@@ -725,6 +1049,8 @@ class Room {
     this.creature = null;              // criatura itinerante autoritativa (v17.1)
     this.coopMechs = new Map();        // siteId -> Map(mech -> {pid, at})
     this.coopUnlocks = new Map();      // siteId -> último unlockId (anti-duplicado)
+    this.lastEv = null;                // último evento encerrado {defId, endedAt}
+    this.restored = false;             // veio do snapshot (TTL de vazia maior)
     tickCreature(this, now(), 0);      // criatura já existe p/ o welcome
   }
   goalPartsSorted() {
@@ -793,6 +1119,311 @@ class Room {
       const old = this.seenOrder.splice(0, this.seenOrder.length - 2000);
       for (const k of old) this.seenEvents.delete(k);
     }
+  }
+}
+
+
+// ------------------------------------------- tokens de sessão + persistência
+// v17.2 — token de sessão: o 1º hello de um pid desconhecido recebe um
+// token (32 bytes aleatórios, base64url) no welcome.sessionToken; o
+// servidor guarda SÓ o SHA-256. Hello seguinte precisa trazer stok =
+// token atual (ou o anterior, dentro da graça de 60s pós-rotação); sem
+// isso: error session-token-invalid + close 4003, sem admitir e sem
+// derrubar quem já está conectado. Cada hello aceito ROTACIONA o token
+// (welcome traz o novo; o antigo vale só na graça — corrida de abas).
+// Limite honesto: quem reivindica um pid primeiro (servidor sem estado)
+// fica dono dele; perder o token = perder o pid neste servidor (o cliente
+// deve gerar outro pid). Token vazado = identidade vazada até rotacionar.
+function hashToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+function hashEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a), Buffer.from(b));
+}
+function tokenMatches(rec, stok, t) {
+  if (!rec) return true;
+  if (typeof stok !== 'string' || stok.length < 20 || stok.length > 128) return false;
+  const h = hashToken(stok);
+  if (hashEquals(h, rec.hash)) return true;
+  if (rec.prevHash && t < (rec.prevUntil || 0) && hashEquals(h, rec.prevHash)) return true;
+  return false;
+}
+function issueOrRotateToken(pid, t) {
+  const token = crypto.randomBytes(32).toString('base64url');
+  const prev = sessionTokens.get(pid);
+  sessionTokens.set(pid, {
+    hash: hashToken(token),
+    prevHash: prev ? prev.hash : null,
+    prevUntil: prev ? t + CFG.tokenGraceSec * 1000 : 0,
+    createdAt: prev ? prev.createdAt : t,
+    updatedAt: t,
+  });
+  // Grava JÁ: se o processo cair antes do save periódico e o cliente já
+  // guardou o token novo, ele ficaria trancado fora do próprio pid.
+  saveStateNow('token');
+  return token;
+}
+
+// Persistência: snapshot JSON atômico (tmp + fsync + rename) em
+// OO_STATE_FILE (padrão ./oo-state.json; 'off' desliga), a cada
+// OO_STATE_SAVE_SEC (padrão 15s), no SIGTERM/SIGINT e em eventos críticos
+// (token, commit de troca, coop-unlock). Restaura no boot: salas/mundo,
+// meta, coop, auditoria+commits de troca, hashes de token, bans/mutes
+// (estruturas reservadas — ainda não há sistema de ban/mute).
+// Render free: o disco é EFÊMERO — o arquivo some em deploy/restart do
+// serviço; ele protege contra queda do processo, não contra troca de
+// instância. P/ durar de verdade: disco persistente (plano pago) com
+// OO_STATE_FILE apontando p/ ele, ou OO_STATE_WEBHOOK_URL (POST do
+// snapshot, fire-and-forget — quem recebe precisa guardar; o servidor
+// NÃO busca o snapshot de volta no boot).
+const persistence = { restored: false, lastSaveAt: null, lastError: null, timer: null };
+function persistenceInfo() {
+  return { enabled: CFG.stateEnabled, lastSaveAt: persistence.lastSaveAt,
+           restored: persistence.restored,
+           pathConfigured: CFG.statePathConfigured };
+}
+function serializeRoom(room) {
+  return {
+    id: room.id, worldId: room.worldId, createdAt: room.createdAt,
+    rev: room.rev, tod: room.tod, weather: room.weather,
+    weatherNextAt: room.weatherNextAt, aurora: room.aurora ? 1 : 0,
+    ev: room.ev, lastEv: room.lastEv, eventIdx: room.eventIdx,
+    eventCounter: room.eventCounter,
+    lastEventStartedAt: room.lastEventStartedAt,
+    nextEventAt: room.nextEventAt, whirlpool: room.whirlpool,
+    goal: { catches: room.goal.catches,
+            parts: [...room.goal.parts.values()] },
+    seenEvents: room.seenOrder.slice(-2000),
+    coopUnlocks: [...room.coopUnlocks.entries()],
+    coopMechs: [...room.coopMechs.entries()]
+      .map(([site, mechs]) => [site, [...mechs.entries()]]),
+    creature: room.creature,
+    tradeAudit: room.tradeAudit.slice(-500),
+    // só commits: troca pendente/ativa não sobrevive a restart (nenhum
+    // item se move sem commit; os jogadores refazem a troca).
+    trades: [...room.trades.values()]
+      .filter(tr => tr.status === 'committed')
+      .map(tr => ({ tid: tr.tid, a: tr.a, b: tr.b, status: 'committed',
+                    offers: tr.offers, version: tr.version,
+                    commitId: tr.commitId, committedAt: tr.committedAt,
+                    createdAt: tr.createdAt })),
+  };
+}
+function snapshotState() {
+  const t = now();
+  // poda: tokens parados há >180 dias e teto de 20000 (mais recentes)
+  const cutoff = t - 180 * 86400000;
+  let entries = [...sessionTokens.entries()]
+    .filter(([, rec]) => (rec.updatedAt || 0) >= cutoff);
+  if (entries.length > 20000) {
+    entries = entries.sort((a, b) => b[1].updatedAt - a[1].updatedAt).slice(0, 20000);
+  }
+  return {
+    schema: 1, version: VERSION, savedAt: t,
+    rooms: [...rooms.values()].slice(-200).map(serializeRoom),
+    sessionTokens: Object.fromEntries(entries),
+    bans: [...bans].slice(-1000), mutes: [...mutes].slice(-1000),
+  };
+}
+function postStateWebhook(body) {
+  let u;
+  try { u = new URL(CFG.stateWebhookUrl); } catch (e) { return; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+  const lib = u.protocol === 'https:' ? https : http;
+  const headers = { 'Content-Type': 'application/json',
+                    'Content-Length': Buffer.byteLength(body) };
+  if (CFG.stateWebhookSecret) headers['x-oo-state-secret'] = CFG.stateWebhookSecret;
+  try {
+    const req = lib.request(u, { method: 'POST', headers, timeout: 5000 }, res => {
+      res.resume();
+    });
+    req.on('timeout', () => req.destroy());
+    req.on('error', e => console.error('[persistência] webhook falhou:', e.message));
+    req.end(body);
+  } catch (e) { console.error('[persistência] webhook falhou:', e.message); }
+}
+function saveStateNow(reason) {
+  if (!CFG.stateEnabled) return false;
+  try {
+    const body = JSON.stringify(snapshotState());
+    const dir = path.dirname(CFG.stateFile);
+    fs.mkdirSync(dir, { recursive: true });
+    const tmp = CFG.stateFile + '.tmp-' + process.pid + '-' +
+      crypto.randomBytes(4).toString('hex');
+    const fd = fs.openSync(tmp, 'w', 0o600);
+    try { fs.writeSync(fd, body); fs.fsyncSync(fd); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, CFG.stateFile);          // atômico no mesmo disco
+    try { const dfd = fs.openSync(dir, 'r'); fs.fsyncSync(dfd); fs.closeSync(dfd); }
+    catch (e) { /* fsync de diretório nem sempre é suportado */ }
+    persistence.lastSaveAt = now();
+    persistence.lastError = null;
+    if (CFG.stateWebhookUrl) postStateWebhook(body);
+    return true;
+  } catch (e) {
+    persistence.lastError = e.message;
+    console.error('[persistência] falha ao salvar (' + reason + '):', e.message);
+    return false;
+  }
+}
+const numOr = (v, def) => Number.isFinite(Number(v)) ? Number(v) : def;
+function restoreRoom(raw, savedAt, t) {
+  if (!raw || typeof raw !== 'object' || !ROOM_RE.test(raw.id || '')) return;
+  const room = new Room(raw.id);
+  room.restored = true;
+  room.emptySince = t;
+  if (typeof raw.worldId === 'string' && raw.worldId.length <= 64) room.worldId = raw.worldId;
+  room.createdAt = numOr(raw.createdAt, room.createdAt);
+  room.rev = Math.max(0, Math.floor(numOr(raw.rev, 0)));
+  // relógio continua de onde parou, avançando pelo tempo desligado
+  const elapsedSec = Math.max(0, (t - savedAt) / 1000);
+  room.tod = ((numOr(raw.tod, room.tod) + elapsedSec * CFG.todRate) % 24 + 24) % 24;
+  if (WEATHERS.some(([name]) => name === raw.weather)) room.weather = raw.weather;
+  room.weatherNextAt = numOr(raw.weatherNextAt, 0);
+  if (room.weatherNextAt <= t) {
+    if (elapsedSec > CFG.weatherMaxSec) room.weather = pickWeather(room.weather);
+    room.weatherNextAt = t + rand(CFG.weatherMinSec, CFG.weatherMaxSec) * 1000;
+  }
+  room.aurora = raw.aurora === 1 && isNightTod(room.tod);
+  room.eventIdx = Math.abs(Math.floor(numOr(raw.eventIdx, 0))) % EVENT_DEFS.length;
+  room.eventCounter = Math.max(0, Math.floor(numOr(raw.eventCounter, 0)));
+  room.lastEventStartedAt = numOr(raw.lastEventStartedAt, 0);
+  room.lastEv = (raw.lastEv && typeof raw.lastEv.defId === 'string')
+    ? { defId: raw.lastEv.defId, endedAt: numOr(raw.lastEv.endedAt, 0) } : null;
+  if (raw.ev && typeof raw.ev === 'object' && numOr(raw.ev.endsAt, 0) > t &&
+      EVENT_DEFS.some(d => d.id === raw.ev.defId)) {
+    room.ev = raw.ev;                            // evento ainda vivo: continua
+    room.nextEventAt = null;
+  } else {
+    if (raw.ev && typeof raw.ev.defId === 'string') {
+      room.lastEv = { defId: raw.ev.defId, endedAt: numOr(raw.ev.endsAt, savedAt) };
+    }
+    room.ev = null;                              // expirado: recalcula, sem repetir
+    const nxt = numOr(raw.nextEventAt, 0);
+    room.nextEventAt = nxt > t ? nxt : t + rand(CFG.eventGapMinSec, CFG.eventGapMaxSec) * 1000;
+  }
+  const wp = raw.whirlpool && typeof raw.whirlpool === 'object' ? raw.whirlpool : null;
+  if (wp && wp.active && numOr(wp.endsAt, 0) > t) {
+    room.whirlpool = { active: true, x: numOr(wp.x, 0), y: numOr(wp.y, 0),
+      radius: 78, startedAt: numOr(wp.startedAt, t),
+      endsAt: numOr(wp.endsAt, t), nextAt: null };
+  } else if (wp && !wp.active && numOr(wp.nextAt, 0) > t) {
+    room.whirlpool = { active: false, x: numOr(wp.x, 0), y: numOr(wp.y, 0),
+      radius: 78, startedAt: null, endsAt: null, nextAt: numOr(wp.nextAt, 0) };
+  } else {
+    room.whirlpool = { active: false, x: 0, y: 0, radius: 78,
+      startedAt: null, endsAt: null,
+      nextAt: t + CFG.whirlpoolCooldownSec * 1000 };
+  }
+  if (raw.goal && typeof raw.goal === 'object') {
+    room.goal.catches = Math.max(0, Math.floor(numOr(raw.goal.catches, 0)));
+    room.goal.parts = new Map();
+    for (const part of (Array.isArray(raw.goal.parts) ? raw.goal.parts : []).slice(0, 5000)) {
+      if (part && PID_RE.test(part.pid || '')) {
+        room.goal.parts.set(part.pid, { pid: part.pid,
+          n: cleanStr(part.n, 24, 'Pescador'),
+          c: Math.max(0, Math.floor(numOr(part.c, 0))) });
+      }
+    }
+  }
+  room.seenOrder = (Array.isArray(raw.seenEvents) ? raw.seenEvents : [])
+    .filter(k => typeof k === 'string' && k.length <= 160).slice(-2000);
+  room.seenEvents = new Set(room.seenOrder);
+  room.coopUnlocks = new Map((Array.isArray(raw.coopUnlocks) ? raw.coopUnlocks : [])
+    .filter(e => Array.isArray(e) && COOP_SITES.some(s => s.id === e[0]) &&
+                 typeof e[1] === 'string'));
+  room.coopMechs = new Map();
+  for (const entry of (Array.isArray(raw.coopMechs) ? raw.coopMechs : [])) {
+    if (!Array.isArray(entry) || !COOP_SITES.some(s => s.id === entry[0])) continue;
+    const mechs = new Map((Array.isArray(entry[1]) ? entry[1] : [])
+      .filter(e => Array.isArray(e) && (e[0] === 0 || e[0] === 1) && e[1] &&
+                   PID_RE.test(e[1].pid || '') && t - numOr(e[1].at, 0) <= 20000)
+      .map(e => [e[0], { pid: e[1].pid, at: numOr(e[1].at, 0) }]));
+    if (mechs.size) room.coopMechs.set(entry[0], mechs);
+  }
+  room.tradeAudit = (Array.isArray(raw.tradeAudit) ? raw.tradeAudit : [])
+    .filter(a => a && typeof a.commitId === 'string').slice(-500);
+  room.trades = new Map();
+  for (const tr of (Array.isArray(raw.trades) ? raw.trades : [])) {
+    if (!tr || typeof tr.tid !== 'string' || !PID_RE.test(tr.a || '') ||
+        !PID_RE.test(tr.b || '') || typeof tr.commitId !== 'string') continue;
+    if (t - numOr(tr.committedAt, 0) >= CFG.tradeCommitKeepSec * 1000) continue;
+    room.trades.set(tr.tid, { tid: tr.tid, a: tr.a, b: tr.b,
+      status: 'committed',
+      offers: { [tr.a]: Array.isArray(tr.offers && tr.offers[tr.a]) ? tr.offers[tr.a] : [],
+                [tr.b]: Array.isArray(tr.offers && tr.offers[tr.b]) ? tr.offers[tr.b] : [] },
+      confirmed: { [tr.a]: true, [tr.b]: true },
+      version: Math.max(0, Math.floor(numOr(tr.version, 0))),
+      createdAt: numOr(tr.createdAt, 0), expiresAt: 0,
+      commitId: tr.commitId, committedAt: numOr(tr.committedAt, 0), closedAt: 0 });
+  }
+  // criatura: só restaura se ainda é o ciclo atual; senão a agenda recria
+  const sch = creatureScheduleAt(t);
+  if (raw.creature && raw.creature.cycle === sch.cycle &&
+      raw.creature.id === sch.def.id && Number.isFinite(raw.creature.x)) {
+    room.creature = raw.creature;
+  } else room.creature = null;
+  const gb = ghostBagScheduleAt(t);
+  room.ghostBagKey = gb.cycle + ':' + (gb.active ? 1 : 0);
+  room.lastTickAt = t;
+  room.nextWorldBroadcastAt = t + CFG.worldBroadcastSec * 1000;
+  tickCreature(room, t, 0);
+  rooms.set(room.id, room);
+}
+function restoreState() {
+  if (!CFG.stateEnabled) return;
+  let text;
+  try { text = fs.readFileSync(CFG.stateFile, 'utf8'); }
+  catch (e) {
+    if (e.code !== 'ENOENT') {
+      console.error('[persistência] não consegui ler o estado:', e.message);
+    }
+    return;
+  }
+  try {
+    const data = JSON.parse(text);
+    if (!data || data.schema !== 1 || !Array.isArray(data.rooms) ||
+        !data.sessionTokens || typeof data.sessionTokens !== 'object') {
+      throw new Error('schema desconhecido');
+    }
+    const t = now();
+    const savedAt = numOr(data.savedAt, t);
+    for (const [pid, rec] of Object.entries(data.sessionTokens)) {
+      if (!PID_RE.test(pid) || !rec || !/^[0-9a-f]{64}$/.test(rec.hash || '')) continue;
+      sessionTokens.set(pid, {
+        hash: rec.hash,
+        prevHash: /^[0-9a-f]{64}$/.test(rec.prevHash || '') ? rec.prevHash : null,
+        prevUntil: numOr(rec.prevUntil, 0),
+        createdAt: numOr(rec.createdAt, savedAt),
+        updatedAt: numOr(rec.updatedAt, savedAt),
+      });
+    }
+    for (const b of (Array.isArray(data.bans) ? data.bans : []).slice(0, 1000)) {
+      if (typeof b === 'string') bans.add(b);
+    }
+    for (const m of (Array.isArray(data.mutes) ? data.mutes : []).slice(0, 1000)) {
+      if (typeof m === 'string') mutes.add(m);
+    }
+    for (const raw of data.rooms.slice(0, 200)) restoreRoom(raw, savedAt, t);
+    persistence.restored = true;
+    console.log(`[persistência] estado restaurado: ${rooms.size} sala(s), ` +
+      `${sessionTokens.size} token(s) (salvo há ${Math.max(0, Math.round((t - savedAt) / 1000))}s)`);
+  } catch (e) {
+    // arquivo corrompido/schema novo: preserva cópia e começa limpo,
+    // nunca sobrescreve o original sem deixar rastro.
+    const backup = CFG.stateFile + '.corrupt-' + Date.now();
+    try { fs.renameSync(CFG.stateFile, backup); } catch (err) {}
+    console.error('[persistência] estado inválido (' + e.message +
+      '); original preservado em ' + backup + ', começando limpo');
+  }
+}
+function initPersistence() {
+  restoreState();
+  if (CFG.stateEnabled && CFG.stateSaveSec > 0 && !persistence.timer) {
+    persistence.timer = setInterval(() => saveStateNow('periodico'),
+      Math.max(1, CFG.stateSaveSec) * 1000);
+    persistence.timer.unref();
   }
 }
 
@@ -905,6 +1536,7 @@ function tickRoom(room, t) {
   }
   // evento oceânico: um por vez
   if (room.ev && t >= room.ev.endsAt) {
+    room.lastEv = { defId: room.ev.defId, endedAt: room.ev.endsAt };
     room.ev = null;
     scheduleNextEvent(room, t);
     room.broadcastWorld();
@@ -960,7 +1592,8 @@ function tickRoom(room, t) {
   // sala vazia -> removida após o TTL (mundo/meta zeram)
   if (room.players.size === 0) {
     if (!room.emptySince) room.emptySince = t;
-    else if (t - room.emptySince >= CFG.roomTtlSec * 1000) {
+    else if (t - room.emptySince >=
+        (room.restored ? CFG.restoredRoomTtlSec : CFG.roomTtlSec) * 1000) {
       rooms.delete(room.id);
       console.log(`[sala ${room.id}] removida (vazia)`);
       return;
@@ -1063,7 +1696,8 @@ function newPlayer(pid, msg, conn) {
     stale: false, graceUntil: null, conn: null,
     joinedAt: now(), lastSeen: now(),
     takeoverStamps: [],
-    rate: { state: [], chat: [], event: [], aurora: [], test: [], tradeReq: [] },
+    rate: { state: [], chat: [], event: [], aurora: [], test: [], tradeReq: [], catch: [] },
+    lastCatchAt: 0,
   };
   applyIdentityFields(p, msg);
   return p;
@@ -1106,6 +1740,16 @@ function handleHello(conn, msg) {
     if (conn.room.id === roomId && conn.player.pid === pid) return sendWelcome(conn); // hello repetido
     return conn.sendError('already-joined', 'Esta conexão já entrou numa sala; abra uma nova conexão para trocar.');
   }
+  // v17.2: pid conhecido exige o token de sessão (stok). Sem token válido
+  // não admite, não cria sala e NÃO derruba a sessão legítima conectada.
+  const knownToken = sessionTokens.get(pid);
+  if (knownToken && !tokenMatches(knownToken, msg.stok, now())) {
+    conn.send({ t: 'error', code: 'session-token-invalid',
+      type: 'session-token-invalid',
+      message: 'Token de sessão inválido ou ausente para este pid. Use o sessionToken do último welcome (campo stok do hello) ou entre com um pid novo.' });
+    conn.close(4003, 'session-token-invalid');
+    return;
+  }
   let room = rooms.get(roomId);
   if (!room) {
     room = new Room(roomId);
@@ -1145,6 +1789,7 @@ function handleHello(conn, msg) {
     existing.jumpFree = true;       // 1º state pós-reconexão não sofre anti-salto
     existing.lastSeen = t;
     conn.player = existing; conn.room = room;
+    conn._sessionToken = issueOrRotateToken(pid, t);   // rotaciona a cada hello aceito
     sendWelcome(conn);
     flushNameError(conn, existing);
     room.broadcast({ t: 'player-state', player: playerSnapshot(existing), serverTs: t }, pid);
@@ -1158,6 +1803,7 @@ function handleHello(conn, msg) {
   p.conn = conn;
   room.players.set(pid, p);
   conn.player = p; conn.room = room;
+  conn._sessionToken = issueOrRotateToken(pid, now());
   sendWelcome(conn);
   flushNameError(conn, p);
   room.broadcast({ t: 'player-join', player: playerSnapshot(p) }, pid);
@@ -1166,8 +1812,11 @@ function handleHello(conn, msg) {
 
 function sendWelcome(conn) {
   const room = conn.room;
+  const sessionToken = conn._sessionToken || undefined;
+  conn._sessionToken = null;   // token só vai no welcome da emissão/rotação
   conn.send({
     t: 'welcome', pid: conn.player.pid, room: room.id, worldId: room.worldId,
+    ...(sessionToken ? { sessionToken } : {}),
     serverTs: now(), rev: room.rev,
     world: room.worldSnapshot(),
     players: [...room.players.values()].map(playerSnapshot), // inclui você
@@ -1319,6 +1968,9 @@ function sanitizeTradeItems(rawItems) {
       ? raw.data : {};
     const stackable = kind === 'material' || kind === 'potion' || kind === 'bait';
     let qty = 1;
+    if (!stackable && raw.qty !== undefined && Number(raw.qty) !== 1) {
+      return { error: 'invalid-event', message: 'trade-offer: item não empilhável tem qty=1.' };
+    }
     if (stackable) {
       qty = Number(raw.qty === undefined ? 1 : raw.qty);
       if (!Number.isInteger(qty) || qty < 1 || qty > 999) {
@@ -1328,15 +1980,38 @@ function sanitizeTradeItems(rawItems) {
     const item = { kind, id, qty };
     if (uid) item.uid = uid;
     if (kind === 'fish') {
-      const fishId = cleanIdStr(dataIn.fishId, 48) || id;
-      const name = cleanStr(typeof dataIn.name === 'string' ? dataIn.name : '', 80, '');
-      const rarity = cleanIdStr(dataIn.rarity, 32) || '';
+      // v17.2: peixe da oferta validado contra a tabela de espécies
+      // (id ou nome precisa existir; raridade/kg/valor plausíveis).
+      const fishIdIn = cleanIdStr(dataIn.fishId, 48) || id;
+      const nameIn = cleanStr(typeof dataIn.name === 'string' ? dataIn.name : '', 80, '');
+      const sp = SPECIES_BY_ID.get(fishIdIn) ||
+        (nameIn ? SPECIES_BY_NAME.get(normSpeciesName(nameIn)) : null);
+      if (!sp) {
+        return { error: 'trade-item-invalid',
+                 message: 'trade-offer: espécie do peixe desconhecida do servidor.' };
+      }
+      if (dataIn.rarity !== undefined && dataIn.rarity !== '' &&
+          dataIn.rarity !== sp.rarity) {
+        return { error: 'trade-item-invalid',
+                 message: 'trade-offer: raridade do peixe não bate com a espécie.' };
+      }
       const mutation = cleanStr(typeof dataIn.mutation === 'string' ? dataIn.mutation : '', 48, '');
       const weight = Number(dataIn.weight);
       const value = Number(dataIn.value);
-      item.data = { fishId, name, rarity, mutation,
-        weight: Number.isFinite(weight) ? Math.round(clamp(weight, 0, 100000) * 10) / 10 : 0,
-        value: Number.isFinite(value) ? Math.round(clamp(value, 0, 100000000)) : 0 };
+      if (dataIn.weight !== undefined &&
+          (!Number.isFinite(weight) || weight <= 0 || weight > sp.maxKg * 3 + 0.1)) {
+        return { error: 'trade-item-invalid',
+                 message: 'trade-offer: peso do peixe fora do plausível p/ a espécie.' };
+      }
+      if (dataIn.value !== undefined &&
+          (!Number.isFinite(value) || value < 0 || value > sp.baseValue * 64 + 10)) {
+        return { error: 'trade-item-invalid',
+                 message: 'trade-offer: valor do peixe fora do plausível p/ a espécie.' };
+      }
+      const name = sp.name;
+      item.data = { fishId: sp.id, name, rarity: sp.rarity, mutation,
+        weight: Number.isFinite(weight) ? Math.round(weight * 10) / 10 : 0,
+        value: Number.isFinite(value) ? Math.round(value) : 0 };
       if (uid) item.data.uid = uid;
       // label regenerado dos dados saneados (nunca o texto livre do cliente)
       item.label = ((mutation ? mutation + ' ' : '') + (name || fishId) +
@@ -1431,6 +2106,7 @@ function commitTrade(room, tr) {
   if (room.tradeAudit.length > 500) {
     room.tradeAudit.splice(0, room.tradeAudit.length - 500);
   }
+  saveStateNow('trade-commit');   // idempotência/auditoria sobrevivem a restart
   console.log(`[sala ${room.id}] troca commit ${tr.commitId} ` +
     `${tr.a}(${tr.offers[tr.a].length} itens) <-> ${tr.b}(${tr.offers[tr.b].length} itens) v${tr.version}`);
   sendTradeCommit(room, tr, tr.a);
@@ -1467,7 +2143,18 @@ function handleTradeEvent(conn, msg, kind, eid) {
   }
   const target = room.players.get(to) ||
     [...room.players.values()].find(pl => pl.sessionId === to);
-  if (!target) return conn.sendError('player-not-found', 'Destinatário da troca não está na sala.');
+  if (!target) {
+    // v17.2: confirm duplicado de troca já commitada (inclusive após
+    // restart, com o par offline) devolve o MESMO commit pelo tid.
+    const done = room.trades.get(tid);
+    if (done && done.status === 'committed' && kind === 'trade-confirm' &&
+        (done.a === p.pid || done.b === p.pid) &&
+        (to === (done.a === p.pid ? done.b : done.a))) {
+      sendTradeCommit(room, done, p.pid);
+      return;
+    }
+    return conn.sendError('player-not-found', 'Destinatário da troca não está na sala.');
+  }
   if (target.pid === p.pid) return conn.sendError('invalid-event', 'trade-*: destinatário é você mesmo.');
   const forward = () => {   // compat: evento direcionado como nas versões anteriores
     if (target.conn && !target.conn.closed) {
@@ -1479,6 +2166,13 @@ function handleTradeEvent(conn, msg, kind, eid) {
   let tr = room.trades.get(tid);
 
   if (kind === 'trade-req') {
+    if (tr && tr.status === 'committed') {
+      // tid de troca concluída não é reciclado dentro da janela de
+      // idempotência — senão o commit antigo sumia e podia duplicar.
+      if ((tr.a === p.pid && tr.b === target.pid) ||
+          (tr.b === p.pid && tr.a === target.pid)) sendTradeCommit(room, tr, p.pid);
+      return conn.sendError('trade-closed', 'Esse tid já foi concluído; use um tid novo p/ outra troca.');
+    }
     if (tr && (tr.status === 'pending' || tr.status === 'active')) {
       if (tr.a === p.pid && tr.b === target.pid) {
         forward();   // req duplicado (retry): reentrega, sem criar outra
@@ -1644,6 +2338,7 @@ function handleEvent(conn, msg) {
       mechs.clear();
       const unlockId = 'coop-' + site.id + '-' + crypto.randomBytes(6).toString('hex');
       room.coopUnlocks.set(site.id, unlockId);
+      saveStateNow('coop-unlock');   // unlock não duplica após restart
       room.broadcast({ t: 'event', kind: 'coop-unlock',
         eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
         from: 'server', serverTs: t, siteId: site.id, unlockId,
@@ -1657,47 +2352,25 @@ function handleEvent(conn, msg) {
     return;
   }
   if (kind === 'catch') {
-    const rawCopies = msg.copies !== undefined ? msg.copies : msg.n2;
-    const copies = rawCopies === undefined ? 1 : Number(rawCopies);
-    if (!Number.isInteger(copies) || copies < 1 || copies > 4) {
-      return conn.sendError('invalid-event', 'catch: copies/n2 deve ser inteiro de 1 a 4.');
+    // v17.2: validação de plausibilidade contra a tabela de espécies
+    // (espécie/raridade/kg/valor/região/evento/Serpente/taxa). Rejeitada:
+    // catch-rejected só p/ quem enviou, NÃO retransmite, NÃO conta na
+    // meta, NÃO marca dedupe (pode corrigir e reenviar com o mesmo eid).
+    const res = validateCatch(msg, room, p, t);
+    if (res.reason) {
+      conn.send({ t: 'error', code: 'catch-rejected', kind: 'catch-rejected',
+                  eid, reason: res.reason, message: res.message, serverTs: t });
+      return;
     }
-    // somente os campos que o cliente envia/consome, validados
-    const data = { copies, n2: copies };
-    if (msg.fish !== undefined) {
-      if (typeof msg.fish !== 'string' || !msg.fish.trim()) {
-        return conn.sendError('invalid-event', 'catch: fish deve ser texto não vazio.');
-      }
-      data.fish = cleanStr(msg.fish, 80, 'um peixe');
-    }
-    const rar = cleanIdStr(msg.rarity, 32); if (rar) data.rarity = rar;
-    const fid = cleanIdStr(msg.fishId, 48); if (fid) data.fishId = fid;
-    if (typeof msg.mut === 'string') data.mut = cleanStr(msg.mut, 48, '');
-    const kg = Number(msg.kg);
-    if (msg.kg !== undefined && msg.kg !== null) {
-      if (!Number.isFinite(kg) || kg < 0 || kg > 100000) {
-        return conn.sendError('invalid-event', 'catch: kg deve ser número entre 0 e 100000.');
-      }
-      data.kg = Math.round(kg * 10) / 10;
-    }
-    if (msg.x !== undefined && msg.x !== null && Number.isFinite(Number(msg.x))) data.x = clamp(Math.round(Number(msg.x)), -COORD_LIMIT, COORD_LIMIT);
-    if (msg.y !== undefined && msg.y !== null && Number.isFinite(Number(msg.y))) data.y = clamp(Math.round(Number(msg.y)), -COORD_LIMIT, COORD_LIMIT);
-    if (msg.v !== undefined) data.v = bool01(msg.v);
-    // Serpente Anciã de Vertigo: só existe na água neon da Bolsa Fantasma.
-    // O cliente anuncia pelo nome (fish) e/ou fishId; fora da janela ativa
-    // o servidor recusa — não retransmite e NÃO conta na meta.
-    const fishNorm = normalizeForFilter(data.fish || '');
-    const isSerpente = data.fishId === 'serpente_ancia' ||
-      fishNorm.includes('serpente ancia');
-    if (isSerpente && !ghostBagScheduleAt(t).active) {
-      return conn.sendError('serpente-invalid',
-        'A Serpente Anciã só pode ser capturada com a Bolsa Fantasma ativa.');
-    }
+    const data = res.data;
     room.markSeen(dedupeKey);
+    p.lastCatchAt = t;
+    p.rate.catch = p.rate.catch.filter(ts => t - ts < 60000);
+    p.rate.catch.push(t);
     // meta coletiva autoritativa: conta UMA vez por (pid, eid)
-    room.goal.catches += copies;
+    room.goal.catches += data.copies;
     const part = room.goal.parts.get(p.pid) || { pid: p.pid, n: p.name || 'Pescador', c: 0 };
-    part.n = p.name || part.n; part.c += copies;
+    part.n = p.name || part.n; part.c += data.copies;
     room.goal.parts.set(p.pid, part);
     room.broadcast({ t: 'event', kind, eid, from: p.pid, fromSessionId: p.sessionId,
                      name: p.name, serverTs: t, ...data }, p.pid);
@@ -1814,6 +2487,7 @@ function createServer() {
         ok: true, service: 'ocean-odyssey-server', version: VERSION,
         rooms: rooms.size, players, online, reconnecting,
         connections: conns.size,
+        persistence: persistenceInfo(),
         uptime: Math.floor((now() - startedAt) / 1000),
       });
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
@@ -1887,15 +2561,18 @@ const pingTimer = setInterval(() => {
 pingTimer.unref();
 
 if (require.main === module) {
+  initPersistence();   // restaura snapshot + save periódico (v17.2)
   const server = createServer();
   server.listen(CFG.port, CFG.host, () => {
     console.log(`[ocean-odyssey] servidor v${VERSION} ouvindo em ${CFG.host}:${CFG.port} (health: GET /)`);
   });
-  const shutdown = () => { console.log('[ocean-odyssey] encerrando...'); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); };
+  const shutdown = () => { console.log('[ocean-odyssey] encerrando...'); saveStateNow('shutdown'); server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 3000).unref(); };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 }
 
 module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS,
                    ghostBagScheduleAt, isFilteredText, sanitizeTradeItems,
-                   creatureScheduleAt, creatureSnapshot, coopMechPos, COOP_SITES, CREATURE_DEFS };
+                   creatureScheduleAt, creatureSnapshot, coopMechPos, COOP_SITES, CREATURE_DEFS,
+                   validateCatch, SPECIES, RARITIES, persistenceInfo,
+                   saveStateNow, snapshotState, initPersistence };
