@@ -5,7 +5,7 @@ services:
     name: ocean-odyssey-server
     runtime: node
     plan: free
-    buildCommand: ""
+    buildCommand: "echo ok"
     startCommand: npm start
     healthCheckPath: /
     envVars:
@@ -14,8 +14,12 @@ services:
       # Origem do jogo publicado (troque se o endereço do jogo mudar).
       - key: ALLOWED_ORIGINS
         value: "https://ryanoliveiralages-create.github.io"
-      # v17.2 persistência: no plano free o disco é efêmero e o snapshot
-      # (./oo-state.json) some em deploy/restart. Com disco persistente,
-      # descomente e aponte p/ o mount (ex.: /data/oo-state.json).
+      # Em produção, exija Origin no handshake WebSocket.
+      - key: OO_REQUIRE_ORIGIN
+        value: "1"
+      # v18 persistência schema 2 (contas/perfis/ledger/guildas + backups
+      # rotativos): no plano free o disco é EFÊMERO e o snapshot
+      # (./oo-state.json) SOME em deploy/restart — contas e perfis se
+      # perdem. Com disco persistente, descomente e aponte p/ o mount.
       # - key: OO_STATE_FILE
       #   value: /data/oo-state.json

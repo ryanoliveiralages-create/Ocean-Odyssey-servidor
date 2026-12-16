@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v17.2.0)
+# Ocean Odyssey — Servidor Multiplayer (v18.0.0)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -10,20 +10,25 @@ jogadores em escrow** (varas nunca são negociáveis — imposto no servidor).
 Na **v17.2 (Segurança e Persistência)** ele ganha **token de sessão** por
 jogador (ninguém se passa pelo `pid` de outro), **validação de captura**
 contra a tabela das 218 espécies e **snapshot persistente** do mundo/meta/
-tokens/trocas, restaurado no restart.
+tokens/trocas, restaurado no restart. Na **v18.0.0** ele ganha **contas**
+(segredo + código de recuperação, só hashes), **perfil/inventário/economia
+autoritativos** por slot com importação única anti-clone, **captura por
+ticket sorteada no servidor**, **trocas atômicas entre perfis** com holds,
+**persistência schema 2** com checksum/backups/fail-closed e as **atividades
+da Fase 2**: chefe cooperativo, expedição em grupo, torneio + ranking de
+temporada, missões colaborativas, medidor de evento mundial e **guildas**.
 
 - **Node.js ≥ 18, zero dependências** (só biblioteca padrão: `http` + `crypto`).
   O WebSocket (RFC 6455) é implementado no próprio `server.js`.
 - Não precisa de `npm install` — não há nada para instalar.
-- O save/inventário de cada jogador continua no celular dele. O servidor
-  **não guarda save** e não conhece moedas: ele cuida do mundo
-  compartilhado, da presença, do chat filtrado, da validação de capturas
-  especiais e do escrow das trocas (ofertas/confirmações/commit), com
-  validação. **Limite honesto:** como o inventário vive no cliente, o
-  servidor não prova criptograficamente que o jogador possui o item
-  ofertado — o escrow garante formato, atomicidade, idempotência e
-  auditoria das mensagens; quem aplica a troca no inventário é o cliente,
-  só ao receber o `trade-commit` (deduplicando pelo `commitId`).
+- Jogador **legado** (sem conta) continua como antes: save no celular,
+  servidor cuidando do mundo/presença/chat e do escrow das trocas.
+  Jogador **protocol 18 com conta+perfil importado** tem moedas/inventário
+  autoritativos no servidor: compra/venda/craft/claim/captura/troca são
+  calculados e gravados aqui, com ledger encadeado por hash. O save local
+  (solo/3 slots) nunca é apagado — a importação é uma cópia única saneada.
+  **Limites honestos** na §8.2/§9 (minigame e posição ainda são declarados
+  pelo cliente, com validação de plausibilidade).
 
 ---
 
@@ -39,7 +44,7 @@ npm start
 Saída esperada:
 
 ```
-[ocean-odyssey] servidor v17.2.0 ouvindo em 0.0.0.0:8080 (health: GET /)
+[ocean-odyssey] servidor v18.0.0 ouvindo em 0.0.0.0:8080 (health: GET /)
 ```
 
 Confira no navegador: `http://localhost:8080/` → deve mostrar algo como
@@ -202,6 +207,16 @@ Todas opcionais — sem nenhuma, valem os números do jogo. Veja `.env.example`.
 | `OO_CATCH_MIN_INTERVAL_MS` | `1500` | Intervalo mínimo entre capturas aceitas do mesmo jogador. |
 | `OO_CATCH_MAX_PER_MINUTE` | `20` | Teto de capturas aceitas por minuto/jogador. |
 | `OO_RESTORED_ROOM_TTL_SEC` | `604800` (7d) | Sala restaurada vazia só é apagada após isso (meta não some no restart). |
+| `OO_BACKUP_KEEP` | `10` | Gerações do snapshot mantidas (principal + `.bak1`…). |
+| `OO_MAX_PAYLOAD_KB` | `256` | Teto por mensagem WebSocket (import de perfil é grande). |
+| `OO_AUTH_REGISTER_PER_HOUR` / `OO_AUTH_RECOVER_PER_HOUR` / `OO_AUTH_HELLO_PER_HOUR` | `30` / `10` / `120` | Limites de auth por IP. |
+| `OO_ECON_PER_MINUTE` / `OO_TICKET_PER_MINUTE` | `120` / `30` | Limites de economia/tickets por conta. |
+| `OO_TICKET_TTL_SEC` | `120` | Validade do ticket de captura. |
+| `OO_TOURNAMENT_SEC` / `OO_MISSIONS_WINDOW_SEC` / `OO_EVENT_METER_SEC` | `600` / `21600` / `7200` | Janelas de torneio/missões/medidor. |
+| `OO_BOSS_MIN_PLAYERS` / `OO_BOSS_FIGHT_SEC` / `OO_BOSS_SHOT_COOLDOWN_MS` / `OO_BOSS_COOLDOWN_SEC` | `2` / `300` / `700` / `900` | Chefe cooperativo. |
+| `OO_GROUP_EXP_SEC` / `OO_GROUP_EXP_COOLDOWN_SEC` | `1800` / `21600` | Expedição em grupo. |
+| `OO_EXPEDITION_SEC` / `OO_EXPEDITION_COOLDOWN_SEC` | `300` / `1800` | Expedição solo autoritativa. |
+| `OO_BOSS_DAMAGE_MULT` / `OO_MISSIONS_TARGET_DIV` | `1` / `1` | **Só testes** — nunca defina em produção. |
 
 As **âncoras de região** (onde os eventos oceânicos nascem, num anel ao redor
 da ilha) já vêm com as coordenadas reais das 16 regiões do jogo. Para mudar:
@@ -321,7 +336,7 @@ crescente para o cliente descartar mensagem velha.
 
 ## 8. Protocolo (JSON sobre WebSocket)
 
-Mensagens de texto JSON. Limite de **64KB** por mensagem (maior = descartada,
+Mensagens de texto JSON. Limite de **256KB** por mensagem (`OO_MAX_PAYLOAD_KB`; maior = descartada,
 a conexão continua). JSON inválido é ignorado. Timestamps do servidor
 (`serverTs`, `startedAt`, `endsAt`, `nextEventAt`, `nextAt`) são **epoch em
 milissegundos**.
@@ -487,7 +502,7 @@ Handshake validado por inteiro: método `GET`, caminho `/` ou `/ws`, headers
 `Upgrade: websocket` + `Connection: upgrade`, `Sec-WebSocket-Version: 13`,
 `Sec-WebSocket-Key` de 16 bytes e **Origin na allowlist**. Frames de cliente
 precisam de máscara (RFC 6455), sem bits RSV, controle nunca fragmentado e
-≤125 bytes, mensagem ≤64KB (acima encerra com 1009), texto em UTF-8 válido
+≤125 bytes, mensagem ≤256KB (acima encerra com 1009), texto em UTF-8 válido
 (senão 1007), binário recusado (1003), fragmentação remontada, ping→pong e
 close respondido com close. **Em produção use sempre `wss://`** (Render/
 Railway/Caddy terminam o TLS); `ws://` só para teste local — o jogo em HTTPS
@@ -509,11 +524,171 @@ aberto). Handshake sem `Origin` (cliente não-navegador) é aceito por padrão;
 `OO_REQUIRE_ORIGIN=1` recusa. Os health checks HTTP do Render/Railway
 (`GET /`) não passam pela checagem de origem e continuam funcionando.
 
+### 8.2 v18 — contas, perfil autoritativo, economia, catch e atividades
+
+Clientes novos enviam no `hello`: `{protocol:18, slotId, accountId?, secret?,
+...campos legados}`. O `welcome` ganha `{protocol:18, caps:[...],
+account:{exists, rev, profile|null, pendingClaims:[]}, act:{...resumo},
+guild:{...}|null, guildInvites:[{guildId,name,tag,by}]}` (guild é o
+snapshot da sua guilda ou null; convites vão à parte). Clientes legados (sem `protocol:18`) continuam como na
+v17.2 — mundo, chat, presença, trocas em escrow e validação de captura
+declarada. **Solo e broker público não passam por este servidor** e seguem
+não-autoritativos (o cliente rotula o modo).
+
+**Conta.** Depois do `hello`, `{t:'auth-register', opId}` cria a conta e
+devolve **uma única vez** `{t:'auth-ok', opId, accountId, secret,
+recoveryCode}` — guarde os dois no cliente; o servidor só guarda **hashes**
+(SHA-256, comparação `timingSafeEqual`) e nunca loga segredo. Login é o
+`hello` com `accountId+secret` (errado = `auth-invalid` + close 4003; o
+token de sessão legado continua rotacionando). `{t:'auth-revoke', opId}`
+troca o segredo (o antigo morre na hora); `{t:'auth-recover', accountId,
+recoveryCode}` **antes** do hello emite segredo+código novos e revoga os
+antigos. Perder segredo **e** código de recuperação = perder a conta (não há
+e-mail/senha). Replay do mesmo `opId` de registro na mesma conexão devolve a
+mesma resposta; após restart, o segredo não pode ser reexibido (use o código
+de recuperação). Um `pid` já vinculado a uma conta não registra outra.
+
+**Perfil autoritativo** por `(accountId, slotId)`:
+`{rev, coins, xp, level, fishBag:[{uid,fishId,rarity,mutation,weight,value,
+region,fav}], aquarium:[uid], materials, baits, potions, auroraTotems,
+treasureMaps, vertigoMapOwned, ownedRods, equippedRod, rodEnchants,
+rodDurability, ownedBoats, equippedBoat, diveGear, vertigoLanterns,
+equippedLantern, equippedSuit, coldSuitOwned, craftedUpgrades, companions,
+bestiary, unlockedRegions, openedChests, quests, defeatedBosses, rebirth,
+stats, achievements, titles, progressFlags, cooldowns, importedAt}`.
+`{t:'profile-import', opId, slotId, profile, fingerprint}` importa o save
+local **uma vez** por conta+slot: tudo é saneado contra os catálogos do jogo
+(itens desconhecidos somem, moedas/nível/pilhas têm teto, valor de peixe é
+limitado ao justo, equipado precisa ser possuído) e o `fingerprint` entra
+num registro anti-clone (o mesmo save não entra em outra conta/slot).
+`progressFlags`/`cooldowns` arbitrários do cliente **não** são aceitos na
+importação (são do servidor). `{t:'profile-sync'}` devolve o perfil atual.
+O save local/solo **nunca é apagado** pela migração.
+
+**Economia.** `{t:'econ', opId, kind, payload}` →
+`{t:'econ-result', opId, ok, rev, profile, error?, result?}`. Kinds:
+`sell-fish{uid}`, `sell-bulk{rarities}`, `buy{cat,id,qty}` (cat:
+rod/boat/lantern/bait/potion/totem/suit/companion/vertigo-map/dive/merchant;
+merchant usa `id:"<regiao>:<kind>:<item>"` e qty = pacotes), `craft{recipeId}`,
+`use-potion{id}`, `enchant{rodId}` (noite, consome 1 Relíquia Encantada não
+favorita), `repair{rodId}`, `equip{cat,id}`, `fav{uid}`, `aquarium{uid,dir}`,
+`claim{source,id}` (quest/contract/material-quest/boss/chest/site/mystery/
+daily/creature/expedition/treasure-open{x,y,regionId}/treasure/secret/weekly
++ fontes de atividade; mapa do tesouro abre e cava no servidor, segredo de
+região e contrato semanal de 40 capturas validadas também), `aurora-totem` (debita 1
+totem e ativa a Aurora da sala atomicamente; a mensagem antiga
+`{t:'aurora-totem'}` também debita se houver perfil e é recusada em
+protocol 18 sem perfil), `death-penalty` (1% das moedas, cooldown 20s),
+`expedition-start{id}` / `expedition-claim{id}` (5min, 50% de sucesso,
+sorteio do servidor). **Preço/recompensa são sempre do servidor** (catálogos
+extraídos do jogo embutidos no `server.js`); valores enviados pelo cliente
+são ignorados. Toda operação exige `opId` único por conta (replay devolve o
+resultado guardado, sem aplicar 2x — inclusive após restart) e aceita `seq`
+monotônico opcional (velho = `stale-seq`). Cada sucesso grava no **ledger**
+encadeado por hash (SHA-256) e salva o snapshot; atividade suspeita gera
+auditoria com severidade, **sem ban automático**. Exceções documentadas:
+preço de upgrade de mergulho (`nível²×2000`) e recompensa de criatura
+observada (3000 moedas + 2 conhecimento) são definidos pelo servidor, pois o
+cliente não tinha tabela única p/ eles; o aquário guarda lista de `uid`s.
+
+**Captura por ticket.** Na mordida, `{t:'catch-ticket', opId, rodId, baitId,
+enchantId, bobber:[x,y], vertigo, ...}` — o servidor valida posse de
+vara/isca/encantamento, posição/região/nível/evento/Bolsa e **sorteia**
+espécie/mutação/kg/valor/cópias/XP/extras com as regras do jogo portadas
+(pesos de raridade, sorte da vara/isca/poção ativa no perfil, isca favorita,
+preferências de hora/clima/estação, Aurora 7x, eventos oceânicos, Relíquia
+Encantada 1/350, Serpente Anciã 2,5% só com a boia na poça neon; passivas de
+vara simplificadas p/ os efeitos de captura). Resposta:
+`{t:'catch-ticket-result', opId, ticketId, rarity, shape, lineBreak,
+expiresAt}` (não revela a espécie). `{t:'catch-claim', ticketId, opId,
+perfect, outcome}` cunha o peixe com `uid` do servidor, credita
+XP/materiais/mapa (1/200), atualiza bestiário/stats/meta/torneio/missões/
+medidor/guilda, consome isca/durabilidade e responde `{t:'catch-result',
+opId, ok, fish, profile, rev}`. Ticket é de **uso único**, expira em 120s,
+1 ativo por conta, vive só em memória (restart invalida). Poções/HP/hunt
+valem os do **perfil** (os campos do cliente são só consultivos). O evento
+`catch` legado é recusado p/ protocol 18 com perfil (`use-catch-ticket`) e
+mantido validado p/ legados. Limite honesto: o minigame em si roda no
+cliente — `perfect`/fuga são declarados; o servidor garante o sorteio, a
+cunhagem e os limites, não a habilidade.
+
+**Trocas autoritativas.** Se os dois lados têm conta+perfil, ofertas
+referenciam `uid`/pilhas do perfil (validadas e enriquecidas pelo servidor),
+itens ofertados ficam **travados** (hold: não vendem/consomem), confirmação
+exige a mesma `version` **e** o mesmo `offerHash`, e o commit transfere
+atomicamente entre perfis com `commitId` incluindo o hash da oferta
+(idempotente, persistido). Varas continuam proibidas; abortar libera os
+holds. Troca mista (autoritativo × legado) é recusada
+(`trade-requires-profile`); legado × legado segue o escrow da v17.2.
+
+**Atividades (Fase 2)** via `{t:'act', kind, opId, ...}` →
+`{t:'act-result',...}` + `{t:'act-state', act}` p/ a sala; o resumo `act`
+também vai no `welcome` e em todo `world`:
+`act{tournament{id,endsAt,ranking[{name,points,catches,bestKg}],podium},
+season{id,ranking},missions{id,endsAt,items[{id,type,rarity,target,prog,
+done,rewardCoins,contributors}]},eventMeter{id,endsAt,points,tiers,
+tiersDone},boss{bossId,status,hp,maxHp,x,y,participants[]}|null,
+expeditions[{siteId,checkpoints,contributors,expiresAt}],guildRanking[]}`.
+Kinds: `boss-join{bossId}`, `boss-start`, `boss-shoot{shotId,x,y}`,
+`boss-leave`, `exp-join{siteId}`, `exp-checkpoint{siteId,checkpoint}`,
+`state`. Torneio/missões/medidor são automáticos (pontos de captura
+validada) — não há join/contribute. Recompensas são creditadas direto
+no perfil via ledger, avisadas com `{t:'act-reward', claim, profile, rev}`
+e registradas em `pendingClaims` (`{claimId,source,id,slotId,reward,at,
+credited}`) p/ o cliente confirmar com `{t:'claim-ack', opId, claimId}`
+(idempotente; ack só remove claim já creditado, nunca apaga recompensa
+não paga; offline recebe no próximo login; sem perfil ainda, o claim
+espera a importação).
+
+- **Chefe cooperativo** (5 chefes): `boss-join{ bossId }` (nível/cooldown/
+  proximidade), `boss-start` (mín. 2, HP escala `×(1+0,75×(n-1))`),
+  `boss-shoot{shotId,x,y}` (presença, alcance, cooldown, shotId único, dano
+  sorteado pelo servidor), `boss-leave`. O chefe anda e ataca no servidor;
+  recompensa cheia p/ quem contribuiu ≥ máx(50, 5% do HP).
+- **Expedição em grupo** (16 locais): `exp-join{siteId}`,
+  `exp-checkpoint{siteId,checkpoint}` com presença validada nos 4
+  checkpoints; completa com ≥2 contribuidores distintos; cooldown por
+  conta+local.
+- **Torneio** de 10min: pontos por captura validada (raridade×cópias),
+  ranking ao vivo, pódio creditado ao virar a janela e **ranking de
+  temporada** mensal.
+- **Missões colaborativas**: 3 por janela de 6h (determinísticas), progresso
+  só de capturas/chefe/expedição validados; recompensa p/ quem contribuiu
+  ≥5% do alvo.
+- **Medidor de evento mundial**: capturas durante evento oceânico/Aurora
+  somam pontos; tiers 10/25/50/100 creditam todos os contribuidores.
+
+**Guildas** via `{t:'guild', kind, opId, ...}` → `{t:'guild-result',...}` /
+`{t:'guild-state', guild, invites}` / `{t:'guild-chat',...}`: `create`
+(nome 3–24 + tag 2–5, filtrados e únicos), `invite` (líder/oficial, por
+`toAccountId` ou `toPid`), `accept`, `decline`, `leave`, `kick`, `promote`,
+`demote`, `transfer`, `disband`, `chat` (cross-sala, filtrado), `info`.
+Máx. 30 membros; tag/nome vão no snapshot de presença (`guildTag`/
+`guildName`); pontos de temporada vêm de capturas/chefe/expedição e o
+ranking de guildas vai no resumo `act`.
+
+**Persistência schema 2.** O snapshot vira envelope
+`{schema:2, version, generation, savedAt, checksum, payload}` (contas,
+perfis, ledger, claims, guildas, temporadas, salas, tokens), gravado
+atomicamente (tmp+fsync+rename, modo 0600) com **backups rotativos**
+(`.bak1`…`.bak9`, `OO_BACKUP_KEEP=10`). No boot, verifica checksum e a cadeia
+do ledger e restaura a geração válida mais nova; snapshot schema 1 (v17.2)
+migra automaticamente. Se **tudo** estiver corrompido mas estado existia, a
+economia **trava fechada** (`econLocked:true` no health; registro/econ/
+atividades/guildas recusados) em vez de inventar saldos — o mundo legado
+continua de pé. Transação interrompida: se o save não aconteceu, o retry com
+o mesmo `opId` aplica uma vez; se aconteceu, o `opId` persistido devolve o
+resultado sem duplicar. **Disco efêmero continua sendo o limite**: no Render
+free, sem disco persistente, deploy/restart apaga contas/perfis/guildas — o
+webhook é fire-and-forget e o servidor não busca o snapshot de volta.
+
 ### Health check
 
 `GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
-`"version":"17.2.0","rooms":N,"players":M,"online":X,"reconnecting":Y,`
-`"connections":C,"persistence":{"enabled":true,"lastSaveAt":epochMs|null,`
+"version":"18.0.0","protocol":18,"caps":[...],"rooms":N,"players":M,`
+`"online":X,"reconnecting":Y,"connections":C,"accounts":A,"guilds":G,`
+`"econLocked":bool,"persistence":{"enabled":true,"schema":2,"generation":N,`
+`"econLocked":bool,"accounts":A,"guilds":G,"lastSaveAt":epochMs|null,`
 `"restored":bool,"pathConfigured":bool},"uptime":segundos}` — `players`
 inclui quem está no grace; `online`/`reconnecting` distinguem os dois
 estados. `persistence` nunca expõe caminho nem conteúdo do snapshot.
@@ -528,20 +703,19 @@ estados. `persistence` nunca expõe caminho nem conteúdo do snapshot.
   mundos e o mesmo arquivo seria sobrescrito. No Render free o disco é
   efêmero: deploy/restart apaga o snapshot (disco persistente pago ou
   webhook resolvem; o webhook só envia, não restaura sozinho).
-- **Autenticação = token de sessão, sem conta/senha.** Quem souber o código
-  da sala entra com o próprio `pid`; se passar pelo `pid` de outro exige o
-  token dele. Mas quem reivindica um `pid` primeiro (servidor sem estado)
-  fica dono, token vazado vale até a próxima rotação e perder o token =
-  perder o `pid`. Não é sistema de contas nem serve p/ ranking público.
-- **Capturas são declaradas pelo cliente.** O servidor valida espécie,
-  raridade, kg, valor, região/evento/Serpente, posição e taxa contra a
-  tabela das 218 espécies, mas não simula a pescaria — um cliente
-  modificado ainda pode declarar uma captura *plausível* que não aconteceu
-  (dentro dos limites de taxa) para a meta/chat.
-- **Troca não prova posse.** O escrow garante o protocolo (ofertas guardadas,
-  confirmações na mesma versão, commit atômico/idempotente, auditoria,
-  varas proibidas), mas o inventário vive no cliente: um cliente modificado
-  pode ofertar o que não tem e/ou não aplicar o commit. Não é anti-cheat.
+- **Conta = segredo + código de recuperação, sem e-mail/senha.** Quem
+  guardar os dois entra de qualquer aparelho; perder os dois = perder a
+  conta/perfil do servidor (o save local continua). Segredo vazado vale até
+  `auth-revoke`/recuperação. Jogador legado segue só com token de sessão:
+  quem reivindica um `pid` primeiro (servidor sem estado) fica dono dele.
+- **Captura autoritativa sorteia no servidor, mas o minigame é do cliente.**
+  Com ticket, espécie/mutação/kg/valor/extras e a cunhagem são do servidor;
+  `perfect`/fuga e a posição declarada (com clamp/anti-salto) ainda vêm do
+  cliente. Legado continua declarando a captura (validada contra as 218
+  espécies, sem cunhar nada).
+- **Troca autoritativa prova posse; legada, não.** Entre perfis, ofertas são
+  validadas/travadas e o commit move os itens no servidor. Legado × legado
+  segue o escrow: formato/atomicidade/idempotência, sem prova de posse.
 - **Filtro de linguagem por lista** (PT+EN + normalização anti-bypass +
   whitelist): barra o óbvio, mas sempre existe um jeito novo de escrever e
   falso positivo é possível. Não substitui moderação humana.
@@ -553,7 +727,8 @@ estados. `persistence` nunca expõe caminho nem conteúdo do snapshot.
   salas simultâneas funcionam num processo só, mas sem garantia — se o jogo
   crescer, o próximo passo é separar salas por processo com um roteador.
 - Plano grátis do Render dorme (ver passo 2): primeiro acesso do dia demora
-  ~30–60s e reseta os mundos.
+  ~30–60s. Sem disco persistente, deploy/restart apaga também contas,
+  perfis e guildas da v18 — para valer, use disco persistente.
 
 ---
 

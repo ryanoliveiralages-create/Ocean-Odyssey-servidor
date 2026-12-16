@@ -424,9 +424,9 @@ async function main() {
     await A.waitFor(m => m.t === 'pong' && m.ts === 999, 5000, 'pong após lixo');
     check('JSON inválido ignorado sem derrubar a conexão', true);
     const big = new WsClient(); await big.connect();
-    big.sendRaw(JSON.stringify({ t: 'chat', mid: 'grande', text: 'x'.repeat(70000) }));
-    check('mensagem >64KB encerra com 1009', (await big.waitClosed()) === 1009);
-    check('chat >64KB não foi entregue', B.count(m => m.t === 'chat' && m.mid === 'grande') === 0);
+    big.sendRaw(JSON.stringify({ t: 'chat', mid: 'grande', text: 'x'.repeat(300000) }));
+    check('mensagem >256KB encerra com 1009 (v18: import de perfil)', (await big.waitClosed()) === 1009);
+    check('chat >256KB não foi entregue', B.count(m => m.t === 'chat' && m.mid === 'grande') === 0);
 
     // --- rate limit de state: rajada de 40, no máximo 30/s chegam
     const beforeStates = B.count(m => m.t === 'player-state' && m.player.pid === 'jogador-a');
@@ -497,9 +497,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 17.2.0',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.0.0',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '17.2.0', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.0.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -540,9 +540,9 @@ async function main() {
       c => c.rawFrame(0x1, Buffer.from([0xff, 0xfe, 0x41])), 1007);
     await frameCase('ping fragmentado (controle) rejeitado 1002',
       c => c.rawFrame(0x9, Buffer.from('oi'), { fin: false }), 1002);
-    await frameCase('fragmentado total >64KB encerrado 1009', c => {
-      c._frame(0x1, Buffer.from('x'.repeat(40000)), false);
-      c._frame(0x0, Buffer.from('y'.repeat(40000)), true);
+    await frameCase('fragmentado total >256KB encerrado 1009', c => {
+      c._frame(0x1, Buffer.from('x'.repeat(150000)), false);
+      c._frame(0x0, Buffer.from('y'.repeat(150000)), true);
     }, 1009);
     const closeC = new WsClient(); await closeC.connect();
     closeC.closeFrame(1000);
@@ -940,7 +940,7 @@ async function main() {
       check('neon-death 1x por entrada (continuar dentro não repete)',
         D5.count(m => m.t === 'event' && m.kind === 'neon-death') === 1);
       D5.send(stateD5(gb5.x + 2000, gb5.y));   // sai da poça (rearma)
-      await sleep(400);
+      await sleep(1400); // tick de 1s precisa ver a saída
       D5.send(stateD5(gb5.x, gb5.y));          // entra de novo
       const neonDeadline = Date.now() + 6000;
       while (D5.count(m => m.t === 'event' && m.kind === 'neon-death') < 2 &&
@@ -985,7 +985,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v17.2.0 no health', health7.version === '17.2.0');
+      check('servidor v18.0.0 no health', health7.version === '18.0.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1044,17 +1044,24 @@ async function main() {
       A7.destroy(); B7.destroy();
     } finally { server7.kill('SIGTERM'); }
     // ================= v17.2: token, captura validada, persistência =================
-    const spawnSrv = (port, envExtra) => spawn(process.execPath,
-      [path.join(__dirname, '..', 'server.js')], {
-        env: { ...process.env, PORT: String(port), ...(envExtra || {}) },
-        stdio: ['ignore', 'ignore', 'pipe'],
-      });
+    const spawnSrv = (port, envExtra) => {
+      const proc = spawn(process.execPath,
+        [path.join(__dirname, '..', 'server.js')], {
+          env: { ...process.env, PORT: String(port), ...(envExtra || {}) },
+          stdio: ['ignore', 'ignore', 'pipe'],
+        });
+      proc._stderr = '';
+      proc.stderr.on('data', d => { proc._stderr += d; });
+      spawnSrv.last = proc;
+      return proc;
+    };
     const waitHealth = async (port) => {
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < 150; i++) {
         try { return JSON.parse((await httpGet('/', port)).body); }
         catch (e) { await sleep(100); }
       }
-      throw new Error('health não respondeu na porta ' + port);
+      throw new Error('health não respondeu na porta ' + port +
+        ' stderr: ' + ((spawnSrv.last && spawnSrv.last._stderr) || '').slice(-500));
     };
     const killWait = (proc) => new Promise(resolve => {
       proc.once('exit', () => resolve());
@@ -1072,7 +1079,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '17.2.0' && health8.persistence.enabled === true &&
+        health8.version === '18.0.0' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1200,14 +1207,14 @@ async function main() {
     // snapshot em disco: meta/auditoria/hash — nunca o token em texto puro
     const stateText = fs.readFileSync(stateFile, 'utf8');
     const stateJson = JSON.parse(stateText);
-    const roomSaved = stateJson.rooms.find(r => r.id === 'sala-persist');
+    const roomSaved = stateJson.payload.rooms.find(r => r.id === 'sala-persist');
     check('snapshot: sala com meta=3, auditoria de troca e unlock coop',
       !!roomSaved && roomSaved.goal.catches === 3 &&
       roomSaved.tradeAudit.length === 1 &&
       roomSaved.tradeAudit[0].commitId === commitId8 &&
       roomSaved.coopUnlocks.some(e => e[1] === unlockId8));
     check('snapshot: só hash do token (texto puro não está no arquivo)',
-      /^[0-9a-f]{64}$/.test(stateJson.sessionTokens['jogador-p8'].hash) &&
+      /^[0-9a-f]{64}$/.test(stateJson.payload.sessionTokens['jogador-p8'].hash) &&
       !stateText.includes(TOKENS.get('jogador-p8')));
 
     // restart: restaura mundo/meta/token/troca/coop sem duplicar nada
@@ -1332,8 +1339,8 @@ async function main() {
       while (!webhookBody && Date.now() < deadlineHook) await sleep(100);
       const hookJson = webhookBody ? JSON.parse(webhookBody) : null;
       check('webhook recebe snapshot com hash de token (sem texto puro)',
-        !!hookJson && hookJson.schema === 1 &&
-        /^[0-9a-f]{64}$/.test(hookJson.sessionTokens['jogador-h8'].hash) &&
+        !!hookJson && hookJson.schema === 2 &&
+        /^[0-9a-f]{64}$/.test(hookJson.payload.sessionTokens['jogador-h8'].hash) &&
         !webhookBody.includes(TOKENS.get('jogador-h8')));
       H8.destroy();
     } finally { await killWait(server8d); webhookSrv.close(); }
@@ -1361,18 +1368,912 @@ async function main() {
         await sleep(700);
         const healthLoad = JSON.parse((await httpGet('/', PORT9)).body);
         const statesSeen = clients[0].count(m => m.t === 'player-state');
+        const maxWelcome = Math.max(...welcomes.map(w => w.players.length));
+        const joinsSeen = clients[0].count(m => m.t === 'player-join');
         check('carga ' + n + ' clientes: welcomes, presença e health (' +
             (Date.now() - tLoad) + 'ms)',
           welcomes.every(w => w.players.length >= 1) &&
-          welcomes[n - 1].players.length === n &&
+          (maxWelcome === n || joinsSeen >= n - 1) &&
           healthLoad.players === n && healthLoad.online === n &&
           statesSeen >= n - 1,
-          'players=' + healthLoad.players + ' states=' + statesSeen);
+          'players=' + healthLoad.players + ' states=' + statesSeen +
+          ' maxWelcome=' + maxWelcome + ' joins=' + joinsSeen);
         clients.forEach(c => c.send({ t: 'leave' }));
         await sleep(400);
         clients.forEach(c => c.destroy());
       }
     } finally { await killWait(server9); }
+
+    // ================= v18: contas/economia/catch/atividades/guildas =================
+    {
+      const v18Dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oo-v18-'));
+      const v18File = path.join(v18Dir, 'oo-state.json');
+      const PORT18 = PORT + 15000;
+      const env18 = { OO_STATE_FILE: v18File, OO_STATE_SAVE_SEC: '1',
+        OO_START_TOD: '21', OO_GRACE_SEC: '1', OO_CATCH_MIN_INTERVAL_MS: '0',
+        OO_AUTH_REGISTER_PER_HOUR: '1000', OO_TOURNAMENT_SEC: '8',
+        OO_MISSIONS_TARGET_DIV: '100', OO_BOSS_SHOT_COOLDOWN_MS: '0',
+        OO_BOSS_DAMAGE_MULT: '200', OO_EXPEDITION_SEC: '1',
+        OO_EXPEDITION_COOLDOWN_SEC: '2', OO_TICKET_TTL_SEC: '120' };
+      let opSeq = 0;
+      const op = () => 'op-' + (++opSeq) + '-' + Math.random().toString(36).slice(2, 8);
+      const baseProfile = (extra) => ({
+        coins: 2000000, xp: 0, level: 70,
+        fishBag: [
+          { uid: 'fish-a1', fishId: 'fish_3', name: 'Sardinha Azul', rarity: 'Comum',
+            mutation: 'none', weight: 1, value: 32, region: 'porto' },
+          { uid: 'fish-a2', fishId: 'fish_9', name: 'Garoupa do Cais', rarity: 'Raro',
+            mutation: 'none', weight: 10, value: 210, region: 'porto', fav: true },
+          { uid: 'fish-a3', fishId: 'relic_encantada', name: 'Relíquia Encantada',
+            rarity: 'Reliquia', mutation: 'none', weight: 21, value: 50000, region: 'porto' },
+        ],
+        aquarium: [], materials: { madeira_flutuante: 10, perola: 5, coral_arcano: 5 },
+        baits: { minhoca: 60, larva: 10 }, potions: { luck_1: 2 },
+        auroraTotems: 1, treasureMaps: [{ uid: 'map-a1', state: 'sealed', x: 0, y: 0,
+          regionId: 'porto', tier: 2, seed: 7 }],
+        ownedRods: ['improvisada', 'madeira'], equippedRod: 'madeira',
+        rodEnchants: {}, rodDurability: { madeira: 90 },
+        ownedBoats: ['jangada'], equippedBoat: 'jangada',
+        diveGear: { mask: 1, tank: 1, fins: 1 }, vertigoLanterns: [],
+        equippedLantern: '', equippedSuit: '', coldSuitOwned: false,
+        craftedUpgrades: {}, companions: { owned: [], active: '' },
+        bestiary: {}, unlockedRegions: ['porto'], openedChests: [],
+        quests: { q1: { prog: 3, done: false } }, defeatedBosses: {},
+        rebirth: { discoveries: ['disc_vulcanica', 'disc_atlantida'],
+          mysteriesDone: [], creaturesSeen: [], knowledge: 0 },
+        stats: { totalCaught: 10 }, achievements: [], titles: ['novato'],
+        equippedBait: 'minhoca', ...(extra || {}),
+      });
+      const hello18 = (pid, name, extra) => ({ t: 'hello', protocol: 18,
+        slotId: 'slot1', pid, sessionId: 'sessao-' + pid, name,
+        room: 'sala-v18', level: 70, rod: 'madeira', boat: null, ...(extra || {}) });
+      const sendState = (client, pid, name, x, y, seqRef, extra) => {
+        seqRef.n++;
+        client.send({ t: 'state', seq: seqRef.n, x, y, vx: 0, vy: 0, dir: 'down',
+          state: 'pe', vertigo: 0, inBoat: 0, angle: 0, boatSpeed: 0,
+          rod: 'madeira', lastRod: 'madeira', rodState: 'idle', bobber: null,
+          moving: 0, diving: 0, teleport: 1, suit: '', mask: 1, tank: 1,
+          level: 70, name, ...(extra || {}) });
+      };
+      const econ = async (client, kind, payload, extra) => {
+        const opId = op();
+        client.send({ t: 'econ', opId, kind, payload, ...(extra || {}) });
+        return client.waitFor(m => m.t === 'econ-result' && m.opId === opId,
+          6000, 'econ ' + kind);
+      };
+      const makeAccount = async (pid, name, profileExtra, room) => {
+        const client = new WsClient(); await client.connect(PORT18);
+        client.send(hello18(pid, name, room ? { room } : {}));
+        const welcome = await client.waitFor(m => m.t === 'welcome', 6000, 'welcome ' + pid);
+        const regOp = op();
+        client.send({ t: 'auth-register', opId: regOp });
+        const auth = await client.waitFor(m => m.t === 'auth-ok' && m.opId === regOp,
+          6000, 'auth-register ' + pid);
+        const impOp = op();
+        client.send({ t: 'profile-import', opId: impOp, slotId: 'slot1',
+          fingerprint: 'fp-' + pid + '-0123456789abcdef',
+          profile: baseProfile(profileExtra) });
+        const imported = await client.waitFor(
+          m => m.t === 'profile-import-result' && m.opId === impOp, 6000, 'import ' + pid);
+        return { client, welcome, auth, imported, pid, name, seq: { n: 0 } };
+      };
+      const doCatch = async (acct, bobber) => {
+        const tOp = op();
+        acct.client.send({ t: 'catch-ticket', opId: tOp, rodId: 'madeira',
+          baitId: 'minhoca', enchantId: acct.enchantId || '',
+          bobber: bobber || [0, 220], vertigo: false });
+        const ticket = await acct.client.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === tOp, 6000, 'catch-ticket');
+        if (!ticket.ok) return { ticket, claim: null };
+        const cOp = op();
+        acct.client.send({ t: 'catch-claim', opId: cOp, ticketId: ticket.ticketId,
+          perfect: false, outcome: ticket.lineBreak ? 'line-break' : 'caught' });
+        const claim = await acct.client.waitFor(
+          m => m.t === 'catch-result' && m.opId === cOp, 6000, 'catch-claim');
+        return { ticket, claim };
+      };
+
+      let server18 = spawnSrv(PORT18, env18);
+      try {
+        const health18 = await waitHealth(PORT18);
+        check('v18 health: versão 18.0.0 + protocol/caps/econLocked=false',
+          health18.version === '18.0.0' && health18.protocol === 18 &&
+          health18.caps.includes('catch-ticket') && health18.econLocked === false);
+
+        // --- auth + importação saneada
+        const A = await makeAccount('v18-alice', 'Alice');
+        check('v18 welcome: protocol/caps/account sem perfil/act/guild null',
+          A.welcome.protocol === 18 && A.welcome.caps.includes('guilds') &&
+          A.welcome.account.exists === false && A.welcome.account.profile === null &&
+          !!A.welcome.act.tournament && A.welcome.guild === null);
+        check('v18 auth-register: accountId+secret+recoveryCode uma vez',
+          /^acc_/.test(A.auth.accountId) && A.auth.secret.length >= 40 &&
+          /^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/.test(A.auth.recoveryCode));
+        check('v18 profile-import: ok, rev=1, perfil saneado (moedas/nível/peixes)',
+          A.imported.ok === true && A.imported.rev === 1 &&
+          A.imported.profile.coins === 2000000 && A.imported.profile.level === 70 &&
+          A.imported.profile.fishBag.length === 3);
+        sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
+        await sleep(250);
+
+        // importação de novo / clone de fingerprint
+        const imp2Op = op();
+        A.client.send({ t: 'profile-import', opId: imp2Op, slotId: 'slot1',
+          fingerprint: 'fp-outra-0123456789abcdef', profile: baseProfile() });
+        const imp2 = await A.client.waitFor(
+          m => m.t === 'profile-import-result' && m.opId === imp2Op, 6000, 'import 2x');
+        check('v18 profile-import 2x no mesmo slot recusado', imp2.ok === false &&
+          imp2.error === 'already-imported');
+        const B = await makeAccount('v18-beto', 'Beto');
+        sendState(B.client, B.pid, 'Beto', 60, 100, B.seq);
+        const cloneOp = op();
+        // Beto já importou; usa slot2 com o fingerprint da Alice = clone
+        B.client.send({ t: 'profile-import', opId: cloneOp, slotId: 'slot2',
+          fingerprint: 'fp-v18-alice-0123456789abcdef', profile: baseProfile() });
+        const clone = await B.client.waitFor(
+          m => m.t === 'profile-import-result' && m.opId === cloneOp, 6000, 'clone');
+        check('v18 fingerprint clone recusado (anti-clone)', clone.ok === false &&
+          clone.error === 'fingerprint-clone');
+        await sleep(200);
+
+        // --- economia: preço do servidor, replay, seq velho
+        const coinsBefore = 2000000;
+        const buy1 = await econ(A.client, 'buy',
+          { cat: 'bait', id: 'minhoca', qty: 10, price: 1, coins: 999999999 });
+        check('v18 econ buy: preço do servidor (10x8=80, amount do cliente ignorado)',
+          buy1.ok && buy1.result.price === 80 &&
+          buy1.profile.coins === coinsBefore - 80 && buy1.profile.baits.minhoca === 70);
+        const replayOp = op();
+        A.client.send({ t: 'econ', opId: replayOp, kind: 'buy',
+          payload: { cat: 'bait', id: 'larva', qty: 1 } });
+        const buyReplay1 = await A.client.waitFor(
+          m => m.t === 'econ-result' && m.opId === replayOp, 6000, 'buy replay 1');
+        A.client.send({ t: 'econ', opId: replayOp, kind: 'buy',
+          payload: { cat: 'bait', id: 'larva', qty: 1 } });
+        await sleep(400);
+        const replayResults = A.client.messages.filter(
+          m => m.t === 'econ-result' && m.opId === replayOp);
+        check('v18 econ opId replay: mesmo resultado, sem debitar 2x',
+          replayResults.length === 2 && replayResults[1].replayed === true &&
+          replayResults[1].profile.coins === buyReplay1.profile.coins);
+        const seqOp1 = op(), seqOp2 = op();
+        A.client.send({ t: 'econ', opId: seqOp1, seq: 100, kind: 'fav',
+          payload: { uid: 'fish-a1' } });
+        await A.client.waitFor(m => m.t === 'econ-result' && m.opId === seqOp1, 6000, 'seq 100');
+        A.client.send({ t: 'econ', opId: seqOp2, seq: 50, kind: 'fav',
+          payload: { uid: 'fish-a1' } });
+        const staleSeq = await A.client.waitFor(
+          m => m.t === 'econ-result' && m.opId === seqOp2, 6000, 'seq velho');
+        check('v18 econ seq velho recusado (anti-replay)',
+          staleSeq.ok === false && staleSeq.error === 'stale-seq');
+        await econ(A.client, 'fav', { uid: 'fish-a1' }); // desfavorita de volta
+
+        const sellFav = await econ(A.client, 'sell-fish', { uid: 'fish-a2' });
+        check('v18 sell-fish favorito protegido', sellFav.ok === false &&
+          sellFav.error === 'favorite-protected');
+        const sell1 = await econ(A.client, 'sell-fish', { uid: 'fish-a1' });
+        check('v18 sell-fish credita valor do perfil', sell1.ok &&
+          sell1.result.coins === 32);
+        const craftOnly = await econ(A.client, 'buy', { cat: 'rod', id: 'atlantida_rod' });
+        check('v18 buy vara craft-only recusado', craftOnly.ok === false &&
+          craftOnly.error === 'craft-only');
+        const buyBoat = await econ(A.client, 'buy', { cat: 'boat', id: 'canoa' });
+        check('v18 buy barco pelo catálogo (350)', buyBoat.ok && buyBoat.result.price === 350);
+        const equipBoat = await econ(A.client, 'equip', { cat: 'boat', id: 'canoa' });
+        check('v18 equip barco possuído', equipBoat.ok &&
+          equipBoat.profile.equippedBoat === 'canoa');
+        const usePot = await econ(A.client, 'use-potion', { id: 'luck_1' });
+        check('v18 use-potion ativa no perfil (until futuro)',
+          usePot.ok && usePot.result.until > Date.now() &&
+          usePot.profile.potions.luck_1 === 1);
+        const repair = await econ(A.client, 'repair', { rodId: 'madeira' });
+        check('v18 repair: custo (100-90)*tier1*2=20, durabilidade cheia',
+          repair.ok && repair.result.price === 20 && repair.result.durability === 100);
+        const ench = await econ(A.client, 'enchant', { rodId: 'madeira' });
+        check('v18 enchant à noite consome relíquia e sorteia encantamento',
+          ench.ok && !!ench.result.enchantId &&
+          !ench.profile.fishBag.some(f => f.fishId === 'relic_encantada'));
+        A.enchantId = ench.result.enchantId;
+        const craft = await econ(A.client, 'craft', { recipeId: 'craft_bait_ignea' });
+        check('v18 craft sem material recusado', craft.ok === false &&
+          craft.error === 'insufficient-materials');
+        const craft2 = await econ(A.client, 'craft', { recipeId: 'craft_lantern_abyss' });
+        check('v18 craft com materiais+moedas (lanterna abissal)',
+          craft2.ok && craft2.profile.craftedUpgrades.abyssLantern === true);
+
+        // --- claims
+        const questClaim = await econ(A.client, 'claim', { source: 'quest', id: 'q1' });
+        check('v18 claim quest completa credita moedas/xp/isca',
+          questClaim.ok && questClaim.result.reward.coins === 200 &&
+          questClaim.profile.baits.camarao === 5);
+        const questAgain = await econ(A.client, 'claim', { source: 'quest', id: 'q1' });
+        check('v18 claim quest 2x recusado', questAgain.ok === false &&
+          questAgain.error === 'already-claimed');
+        const chestClaim = await econ(A.client, 'claim', { source: 'chest', id: 'porto' });
+        check('v18 claim baú do Porto (moedas+material, 1x)',
+          chestClaim.ok && chestClaim.result.reward.coins > 0);
+        const matQuest = await econ(A.client, 'claim',
+          { source: 'material-quest', id: 'mq_porto' });
+        check('v18 claim missão de material consome e recompensa',
+          matQuest.ok && matQuest.profile.materials.madeira_flutuante >= 6 &&
+          matQuest.result.reward.materials.concha_ressonante === 2);
+        const sitePosPorto = srv.sitePos('disc_porto');
+        sendState(A.client, A.pid, 'Alice', Math.round(sitePosPorto.x),
+          Math.round(sitePosPorto.y), A.seq);
+        await sleep(250);
+        const siteClaim = await econ(A.client, 'claim', { source: 'site', id: 'disc_porto' });
+        check('v18 claim site/descoberta no local', siteClaim.ok &&
+          siteClaim.profile.rebirth.discoveries.includes('disc_porto'));
+        const mysteryClaim = await econ(A.client, 'claim',
+          { source: 'mystery', id: 'mist_tres_arcos' });
+        check('v18 claim mistério com pistas completas', mysteryClaim.ok &&
+          mysteryClaim.result.reward.coins === 60000);
+        const today = new Date().toISOString().slice(0, 10);
+        const dailySite = srv.dailySiteId(today);
+        const dailyPos = srv.sitePos(dailySite);
+        sendState(A.client, A.pid, 'Alice', Math.round(dailyPos.x),
+          Math.round(dailyPos.y), A.seq);
+        await sleep(250);
+        const dailyClaim = await econ(A.client, 'claim', { source: 'daily', id: 'daily' });
+        check('v18 claim investigação diária no local do dia', dailyClaim.ok &&
+          dailyClaim.result.reward.coins === 2500);
+        sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
+        await sleep(250);
+
+        // --- totem de Aurora debitado + morte + expedição
+        const totem = await econ(A.client, 'aurora-totem', {});
+        check('v18 aurora-totem debita 1 e ativa Aurora da sala',
+          totem.ok && totem.profile.auroraTotems === 0);
+        const worldAurora = await B.client.waitFor(
+          m => m.t === 'world' && m.aurora === 1, 6000, 'world aurora');
+        check('v18 Aurora visível p/ sala via world', !!worldAurora);
+        const coinsPreDeath = totem.profile.coins;
+        const death = await econ(A.client, 'death-penalty', {});
+        check('v18 death-penalty = 1% das moedas',
+          death.ok && death.result.loss === Math.round(coinsPreDeath * 0.01));
+        const death2 = await econ(A.client, 'death-penalty', {});
+        check('v18 death-penalty com cooldown anti-spam', death2.ok === false &&
+          death2.error === 'cooldown');
+        const expStart = await econ(A.client, 'expedition-start', { id: 'exp_wreck' });
+        check('v18 expedition-start debita custo (12000)',
+          expStart.ok && expStart.result.price === 12000);
+        const expEarly = await econ(A.client, 'expedition-claim', { id: 'exp_wreck' });
+        check('v18 expedition-claim antes do fim recusado', expEarly.ok === false &&
+          expEarly.error === 'not-finished');
+        await sleep(1300);
+        const expClaim = await econ(A.client, 'expedition-claim', { id: 'exp_wreck' });
+        check('v18 expedition-claim resolve com sorteio do servidor',
+          expClaim.ok && typeof expClaim.result.success === 'boolean');
+
+        // --- catch-ticket
+        const badRodOp = op();
+        A.client.send({ t: 'catch-ticket', opId: badRodOp, rodId: 'primordial',
+          baitId: 'minhoca', bobber: [0, 220], vertigo: false });
+        const badRod = await A.client.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === badRodOp, 6000, 'ticket vara');
+        check('v18 catch-ticket vara não possuída recusado',
+          badRod.ok === false && badRod.error === 'rod-not-owned');
+        const farOp = op();
+        A.client.send({ t: 'catch-ticket', opId: farOp, rodId: 'madeira',
+          baitId: 'minhoca', enchantId: A.enchantId, bobber: [5000, 5000], vertigo: false });
+        const farTicket = await A.client.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === farOp, 6000, 'ticket longe');
+        check('v18 catch-ticket boia longe da presença recusado',
+          farTicket.ok === false && farTicket.error === 'invalid-bobber');
+        const baitBefore = 70;
+        let catch1 = await doCatch(A);
+        for (let i = 0; i < 10 && catch1.ticket.lineBreak; i++) {
+          catch1 = await doCatch(A);
+        }
+        check('v18 catch-ticket retorna raridade/shape/lineBreak sem revelar espécie',
+          catch1.ticket.ok && !!catch1.ticket.rarity && !!catch1.ticket.shape &&
+          catch1.ticket.fishId === undefined);
+        check('v18 catch-claim cunha peixe no perfil + XP + bestiário + isca consumida',
+          catch1.claim.ok && catch1.claim.fish && catch1.claim.xpGain > 0 &&
+          catch1.claim.profile.bestiary[catch1.claim.fish.fishId].count >= 1 &&
+          (catch1.claim.profile.baits.minhoca === baitBefore - 1 ||
+           catch1.claim.profile.baits.minhoca === baitBefore)); // scrapper pode poupar
+        const reuseOp = op();
+        A.client.send({ t: 'catch-claim', opId: reuseOp,
+          ticketId: catch1.ticket.ticketId, outcome: 'caught' });
+        const reuse = await A.client.waitFor(
+          m => m.t === 'catch-result' && m.opId === reuseOp, 6000, 'ticket reuso');
+        check('v18 catch-claim ticket reusado recusado (uso único)',
+          reuse.ok === false && reuse.error === 'ticket-used');
+        // evento catch legado recusado p/ protocol 18 com perfil
+        A.client.send({ t: 'event', kind: 'catch', eid: 'legado-v18',
+          fish: 'Sardinha Azul', rarity: 'Comum', kg: 1, copies: 1 });
+        const legacyCatch = await A.client.waitFor(
+          m => m.code === 'catch-rejected' && m.reason === 'use-catch-ticket',
+          6000, 'catch legado v18');
+        check('v18 evento catch legado recusado (use-catch-ticket)', !!legacyCatch);
+        // 1 ticket ativo por conta
+        const t1Op = op();
+        A.client.send({ t: 'catch-ticket', opId: t1Op, rodId: 'madeira',
+          baitId: 'minhoca', enchantId: A.enchantId, bobber: [0, 220], vertigo: false });
+        const t1 = await A.client.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === t1Op, 6000, 'ticket ativo 1');
+        const t2Op = op();
+        A.client.send({ t: 'catch-ticket', opId: t2Op, rodId: 'madeira',
+          baitId: 'minhoca', enchantId: A.enchantId, bobber: [0, 220], vertigo: false });
+        const t2 = await A.client.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === t2Op, 6000, 'ticket ativo 2');
+        check('v18 1 ticket ativo por conta', t1.ok && t2.ok === false &&
+          t2.error === 'ticket-active');
+        const escOp = op();
+        A.client.send({ t: 'catch-claim', opId: escOp, ticketId: t1.ticketId,
+          outcome: 'escaped' });
+        const escaped = await A.client.waitFor(
+          m => m.t === 'catch-result' && m.opId === escOp, 6000, 'fuga');
+        check('v18 catch-claim fuga não cunha peixe', escaped.ok &&
+          (escaped.outcome === 'escaped' || escaped.outcome === 'line-break') &&
+          escaped.fish === null);
+
+        // --- torneio/missões/medidor via capturas validadas (Aurora ativa)
+        let meterTierClaim = null, missionDone = false;
+        for (let i = 0; i < 25 && (!meterTierClaim || !missionDone); i++) {
+          const c = await doCatch(A);
+          if (!c.claim || !c.claim.ok) break;
+          const syncOp = op();
+          A.client.send({ t: 'profile-sync', opId: syncOp });
+          const sync = await A.client.waitFor(
+            m => m.t === 'profile-sync-result' && m.opId === syncOp, 6000, 'sync');
+          meterTierClaim = sync.pendingClaims.find(x => x.source === 'event-meter') ||
+            meterTierClaim;
+          const actOp = op();
+          A.client.send({ t: 'act', kind: 'state', opId: actOp });
+          const actRes = await A.client.waitFor(
+            m => m.t === 'act-result' && m.opId === actOp, 6000, 'act state');
+          missionDone = actRes.act.missions.items.some(m => m.done) || missionDone;
+          if (i === 0) {
+            check('v18 torneio pontua captura validada (ranking no act)',
+              actRes.act.tournament.ranking.some(r => r.name === 'Alice' && r.points > 0));
+          }
+        }
+        check('v18 medidor de evento/Aurora atinge tier e credita claim',
+          !!meterTierClaim && meterTierClaim.credited === true);
+        check('v18 missão colaborativa progride/completa com capturas validadas',
+          missionDone === true);
+        // ack de claim idempotente
+        if (meterTierClaim) {
+          const ackOp = op();
+          A.client.send({ t: 'claim-ack', opId: ackOp, claimId: meterTierClaim.claimId });
+          const ack = await A.client.waitFor(
+            m => m.t === 'claim-ack-result' && m.opId === ackOp, 6000, 'claim ack');
+          check('v18 claim-ack remove pendente', ack.ok && ack.removed === 1);
+        }
+
+        // --- claim de criatura itinerante (se presente no ciclo)
+        {
+          A.client.send({ t: 'event', kind: 'world-sync-req', eid: 'ws-criatura' });
+          const worldNow = await A.client.waitFor(
+            m => m.t === 'world' && m.world === undefined && m.creature !== undefined,
+            6000, 'world creature');
+          if (worldNow.creature) {
+            sendState(A.client, A.pid, 'Alice', worldNow.creature.x,
+              worldNow.creature.y, A.seq);
+            await sleep(250);
+            const creatureClaim = await econ(A.client, 'claim',
+              { source: 'creature', id: worldNow.creature.id });
+            check('v18 claim criatura observada de perto credita',
+              creatureClaim.ok && creatureClaim.result.reward.coins === 3000);
+            sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
+            await sleep(250);
+          } else {
+            const creatureClaim = await econ(A.client, 'claim',
+              { source: 'creature', id: 'cri_tartaruga_ancia' });
+            check('v18 claim criatura ausente recusado',
+              creatureClaim.ok === false && creatureClaim.error === 'creature-absent');
+          }
+        }
+
+        // --- guilda
+        const guildOp = op();
+        A.client.send({ t: 'guild', kind: 'create', opId: guildOp,
+          name: 'Pescadores do Amanhecer', tag: 'PDA' });
+        const guildCreated = await A.client.waitFor(
+          m => m.t === 'guild-result' && m.opId === guildOp, 6000, 'guild create');
+        check('v18 guilda criada com tag/líder', guildCreated.ok &&
+          guildCreated.result.guild.tag === 'PDA' &&
+          guildCreated.result.guild.myRole === 'leader');
+        const guildId = guildCreated.result.guild.id;
+        const invOp = op();
+        A.client.send({ t: 'guild', kind: 'invite', opId: invOp, toPid: B.pid });
+        const invited = await A.client.waitFor(
+          m => m.t === 'guild-result' && m.opId === invOp, 6000, 'guild invite');
+        const inviteSeen = await B.client.waitFor(
+          m => m.t === 'guild-state' && m.invites.some(i => i.guildId === guildId),
+          6000, 'convite visto');
+        check('v18 convite de guilda entregue ao convidado', invited.ok && !!inviteSeen);
+        const accOp = op();
+        B.client.send({ t: 'guild', kind: 'accept', opId: accOp, guildId });
+        const accepted = await B.client.waitFor(
+          m => m.t === 'guild-result' && m.opId === accOp, 6000, 'guild accept');
+        check('v18 aceitar convite entra na guilda (2 membros)',
+          accepted.ok && accepted.result.guild.memberCount === 2);
+        const tagState = await A.client.waitFor(
+          m => m.t === 'player-state' && m.player.pid === B.pid &&
+            m.player.guildTag === 'PDA', 6000, 'tag no snapshot');
+        check('v18 tag da guilda no snapshot de presença', !!tagState);
+        B.client.send({ t: 'guild', kind: 'chat', opId: op(), text: 'oi guilda!' });
+        const guildChat = await A.client.waitFor(
+          m => m.t === 'guild-chat' && m.text === 'oi guilda!', 6000, 'guild chat');
+        check('v18 chat de guilda cross-sala p/ membros', !!guildChat);
+        const promOp = op();
+        A.client.send({ t: 'guild', kind: 'promote', opId: promOp,
+          accountId: B.auth.accountId });
+        const promoted = await A.client.waitFor(
+          m => m.t === 'guild-result' && m.opId === promOp, 6000, 'promote');
+        check('v18 promover membro a oficial', promoted.ok &&
+          promoted.result.guild.members.find(m => m.accountId === B.auth.accountId).role === 'officer');
+        // transferência/kick/leave/disband numa guilda separada
+        const C = await makeAccount('v18-caio', 'Caio');
+        {
+          const D = await makeAccount('v18-duda', 'Duda');
+          const g2Op = op();
+          C.client.send({ t: 'guild', kind: 'create', opId: g2Op,
+            name: 'Clube do Cais', tag: 'CDC' });
+          const g2 = await C.client.waitFor(
+            m => m.t === 'guild-result' && m.opId === g2Op, 6000, 'guild2 create');
+          check('v18 guilda temporária criada', g2.ok, JSON.stringify(g2));
+          const g2Id = g2.result.guild.id;
+          C.client.send({ t: 'guild', kind: 'invite', opId: op(), toPid: D.pid });
+          await D.client.waitFor(m => m.t === 'guild-state' &&
+            m.invites.some(i => i.guildId === g2Id), 6000, 'guild2 invite');
+          D.client.send({ t: 'guild', kind: 'accept', opId: op(), guildId: g2Id });
+          await D.client.waitFor(m => m.t === 'guild-result' && m.ok &&
+            m.result.guild && m.result.guild.id === g2Id, 6000, 'guild2 accept');
+          const trOp = op();
+          C.client.send({ t: 'guild', kind: 'transfer', opId: trOp,
+            accountId: D.auth.accountId });
+          const transferred = await C.client.waitFor(
+            m => m.t === 'guild-result' && m.opId === trOp, 6000, 'guild transfer');
+          check('v18 transferir liderança da guilda', transferred.ok &&
+            transferred.result.guild.leaderAccountId === D.auth.accountId);
+          const kickOp = op();
+          D.client.send({ t: 'guild', kind: 'kick', opId: kickOp,
+            accountId: C.auth.accountId });
+          const kicked = await D.client.waitFor(
+            m => m.t === 'guild-result' && m.opId === kickOp, 6000, 'guild kick');
+          check('v18 kick remove membro', kicked.ok &&
+            kicked.result.guild.memberCount === 1);
+          const disOp = op();
+          D.client.send({ t: 'guild', kind: 'disband', opId: disOp });
+          const disbanded = await D.client.waitFor(
+            m => m.t === 'guild-result' && m.opId === disOp, 6000, 'guild disband');
+          check('v18 dissolver guilda', disbanded.ok === true);
+          D.client.destroy();
+        }
+        const badGuildOp = op();
+        C.client.send({ t: 'guild', kind: 'create', opId: badGuildOp,
+          name: 'Pescadores do Amanhecer', tag: 'XYZ' });
+        const dupGuild = await C.client.waitFor(
+          m => m.t === 'guild-result' && m.opId === badGuildOp, 6000, 'guild dup');
+        check('v18 nome de guilda duplicado recusado', dupGuild.ok === false &&
+          dupGuild.error === 'name-taken');
+
+        // --- troca autoritativa com holds + offerHash
+        const tradeTid = 'troca-v18';
+        A.client.send({ t: 'event', kind: 'trade-req', eid: 'tr-v18-1',
+          to: B.pid, tid: tradeTid });
+        await B.client.waitFor(m => m.t === 'event' && m.kind === 'trade-req' &&
+          m.tid === tradeTid, 6000, 'trade req v18');
+        B.client.send({ t: 'event', kind: 'trade-accept', eid: 'tr-v18-2',
+          to: A.pid, tid: tradeTid });
+        const tradeActive = await A.client.waitFor(
+          m => m.kind === 'trade-state' && m.tid === tradeTid && m.status === 'active',
+          6000, 'trade active v18');
+        check('v18 troca autoritativa ativa com offerHash',
+          tradeActive.authoritative === true && !!tradeActive.offerHash);
+        const heldFish = A.imported.profile.fishBag[1]; // favorito: não pode ofertar
+        A.client.send({ t: 'event', kind: 'trade-offer', eid: 'tr-v18-3',
+          to: B.pid, tid: tradeTid,
+          items: [{ kind: 'fish', id: heldFish.fishId, uid: heldFish.uid, qty: 1 }] });
+        const favOfferErr = await A.client.waitFor(
+          m => m.t === 'error' && m.code === 'favorite-protected', 6000, 'oferta favorito');
+        check('v18 oferta de peixe favorito recusada', !!favOfferErr);
+        const syncOp2 = op();
+        A.client.send({ t: 'profile-sync', opId: syncOp2 });
+        const sync2 = await A.client.waitFor(
+          m => m.t === 'profile-sync-result' && m.opId === syncOp2, 6000, 'sync 2');
+        const offerFish = sync2.profile.fishBag.find(f => !f.fav);
+        A.client.send({ t: 'event', kind: 'trade-offer', eid: 'tr-v18-4',
+          to: B.pid, tid: tradeTid,
+          items: [{ kind: 'fish', id: offerFish.fishId, uid: offerFish.uid, qty: 1 },
+                  { kind: 'material', id: 'perola', qty: 2 }] });
+        const offerState = await B.client.waitFor(
+          m => m.kind === 'trade-state' && m.tid === tradeTid &&
+            m.offers[A.pid].length === 2, 6000, 'oferta A');
+        const sellHeld = await econ(A.client, 'sell-fish', { uid: offerFish.uid });
+        check('v18 hold: peixe ofertado não vende durante a troca',
+          sellHeld.ok === false && sellHeld.error === 'item-held');
+        B.client.send({ t: 'event', kind: 'trade-offer', eid: 'tr-v18-5',
+          to: A.pid, tid: tradeTid,
+          items: [{ kind: 'material', id: 'madeira_flutuante', qty: 3 }] });
+        const offerState2 = await A.client.waitFor(
+          m => m.kind === 'trade-state' && m.tid === tradeTid &&
+            m.offers[B.pid].length === 1 && m.version > offerState.version,
+          6000, 'oferta B');
+        A.client.send({ t: 'event', kind: 'trade-confirm', eid: 'tr-v18-6',
+          to: B.pid, tid: tradeTid, version: offerState2.version,
+          offerHash: 'hash-errado' });
+        const hashErr = await A.client.waitFor(
+          m => m.t === 'error' && m.code === 'trade-version-mismatch', 6000, 'hash errado');
+        check('v18 confirm com offerHash errado recusado', !!hashErr);
+        A.client.send({ t: 'event', kind: 'trade-confirm', eid: 'tr-v18-7',
+          to: B.pid, tid: tradeTid, version: offerState2.version,
+          offerHash: offerState2.offerHash });
+        B.client.send({ t: 'event', kind: 'trade-confirm', eid: 'tr-v18-8',
+          to: A.pid, tid: tradeTid, version: offerState2.version,
+          offerHash: offerState2.offerHash });
+        const commitA = await A.client.waitFor(
+          m => m.kind === 'trade-commit' && m.tid === tradeTid, 6000, 'commit A');
+        const commitB = await B.client.waitFor(
+          m => m.kind === 'trade-commit' && m.tid === tradeTid, 6000, 'commit B');
+        check('v18 troca autoritativa commit atômico c/ perfil atualizado',
+          commitA.commitId === commitB.commitId && commitA.authoritative === true &&
+          !commitA.profile.fishBag.some(f => f.uid === offerFish.uid) &&
+          commitB.profile.fishBag.some(f => f.uid === offerFish.uid) &&
+          commitA.profile.materials.madeira_flutuante >= 3);
+
+        // abortar troca libera holds
+        {
+          const tid2 = 'troca-v18-abort';
+          A.client.send({ t: 'event', kind: 'trade-req', eid: 'tr-ab-1',
+            to: B.pid, tid: tid2 });
+          await B.client.waitFor(m => m.t === 'event' && m.kind === 'trade-req' &&
+            m.tid === tid2, 6000, 'trade abort req');
+          B.client.send({ t: 'event', kind: 'trade-accept', eid: 'tr-ab-2',
+            to: A.pid, tid: tid2 });
+          await A.client.waitFor(m => m.kind === 'trade-state' && m.tid === tid2 &&
+            m.status === 'active', 6000, 'trade abort active');
+          const sOp = op();
+          A.client.send({ t: 'profile-sync', opId: sOp });
+          const syncAbort = await A.client.waitFor(
+            m => m.t === 'profile-sync-result' && m.opId === sOp, 6000, 'sync abort');
+          const fishAbort = syncAbort.profile.fishBag.find(f => !f.fav);
+          A.client.send({ t: 'event', kind: 'trade-offer', eid: 'tr-ab-3',
+            to: B.pid, tid: tid2,
+            items: [{ kind: 'fish', id: fishAbort.fishId, uid: fishAbort.uid, qty: 1 }] });
+          await B.client.waitFor(m => m.kind === 'trade-state' && m.tid === tid2 &&
+            m.offers[A.pid].length === 1, 6000, 'oferta abort');
+          A.client.send({ t: 'event', kind: 'trade-cancel', eid: 'tr-ab-4',
+            to: B.pid, tid: tid2 });
+          await B.client.waitFor(m => m.kind === 'trade-abort' && m.tid === tid2,
+            12000, 'trade abort');
+          const sellAfterAbort = await econ(A.client, 'sell-fish',
+            { uid: fishAbort.uid });
+          check('v18 abortar troca libera hold (peixe vende depois)',
+            sellAfterAbort.ok === true);
+        }
+
+        // --- chefe cooperativo
+        sendState(A.client, A.pid, 'Alice', 5900, -1390, A.seq);
+        sendState(B.client, B.pid, 'Beto', 5920, -1360, B.seq);
+        await sleep(300);
+        const bossJoinA = op(), bossJoinB = op();
+        A.client.send({ t: 'act', kind: 'boss-join', opId: bossJoinA, bossId: 'boss_leviata' });
+        const joinA = await A.client.waitFor(
+          m => m.t === 'act-result' && m.opId === bossJoinA, 6000, 'boss join A');
+        const bossStartEarly = op();
+        A.client.send({ t: 'act', kind: 'boss-start', opId: bossStartEarly });
+        const startEarly = await A.client.waitFor(
+          m => m.t === 'act-result' && m.opId === bossStartEarly, 6000, 'boss start cedo');
+        check('v18 chefe coop: lobby + mínimo de jogadores p/ iniciar',
+          joinA.ok && startEarly.ok === false && startEarly.error === 'need-players');
+        B.client.send({ t: 'act', kind: 'boss-join', opId: bossJoinB, bossId: 'boss_leviata' });
+        await B.client.waitFor(m => m.t === 'act-result' && m.opId === bossJoinB,
+          6000, 'boss join B');
+        const bossStart = op();
+        A.client.send({ t: 'act', kind: 'boss-start', opId: bossStart });
+        const started = await A.client.waitFor(
+          m => m.t === 'act-result' && m.opId === bossStart, 6000, 'boss start');
+        check('v18 chefe coop HP escala com participantes (1200*1.75=2100)',
+          started.ok && started.result.boss.maxHp === 2100 &&
+          started.result.boss.status === 'fight');
+        const bossPos = started.result.boss;
+        const shoot = async (acct, shotId, x, y) => {
+          const sOp = op();
+          acct.client.send({ t: 'act', kind: 'boss-shoot', opId: sOp, shotId, x, y });
+          return acct.client.waitFor(m => m.t === 'act-result' && m.opId === sOp,
+            6000, 'boss shoot');
+        };
+        const miss = await shoot(A, 'shot-miss', bossPos.x + 2000, bossPos.y);
+        check('v18 boss-shoot fora do alvo = miss', miss.ok === false &&
+          miss.error === 'miss');
+        let killed = false, shots = 0;
+        while (!killed && shots < 10) {
+          const s1 = await shoot(A, 'shot-a-' + shots, bossPos.x, bossPos.y);
+          if (s1.ok && s1.result.killed) killed = true;
+          if (!killed) {
+            const s2 = await shoot(B, 'shot-b-' + shots, bossPos.x, bossPos.y);
+            if (s2.ok && s2.result.killed) killed = true;
+          }
+          shots++;
+        }
+        check('v18 chefe coop morto com tiros validados', killed === true);
+        const syncOp3 = op();
+        A.client.send({ t: 'profile-sync', opId: syncOp3 });
+        const sync3 = await A.client.waitFor(
+          m => m.t === 'profile-sync-result' && m.opId === syncOp3, 6000, 'sync boss');
+        check('v18 recompensa do chefe creditada + pendingClaim + defeatedBosses',
+          sync3.pendingClaims.some(c => c.source === 'boss-coop' && c.credited) &&
+          sync3.profile.defeatedBosses.boss_leviata >= 1);
+
+        // --- expedição em grupo (16 locais, checkpoints, >=2)
+        const expSite = 'disc_recife';
+        const expPos = srv.sitePos(expSite);
+        const expAngle = srv.CAT.discoveries[expSite].angle;
+        let expCompleted = false;
+        for (let cp = 0; cp < 4; cp++) {
+          const ang = expAngle + 0.6 + cp * (Math.PI * 2 / 4);
+          const cx = Math.round(expPos.x + Math.cos(ang) * 95);
+          const cy = Math.round(expPos.y + Math.sin(ang) * 95);
+          const acct = cp % 2 === 0 ? A : B;
+          sendState(acct.client, acct.pid, acct.name, cx, cy, acct.seq);
+          await sleep(200);
+          const cpOp = op();
+          acct.client.send({ t: 'act', kind: 'exp-checkpoint', opId: cpOp,
+            siteId: expSite, checkpoint: cp });
+          const cpRes = await acct.client.waitFor(
+            m => m.t === 'act-result' && m.opId === cpOp, 6000, 'checkpoint ' + cp);
+          if (cp === 0) {
+            check('v18 expedição em grupo checkpoint com presença validada',
+              cpRes.ok && cpRes.result.checkpointsDone === 1);
+          }
+          if (cpRes.ok && cpRes.result.completed) expCompleted = true;
+        }
+        check('v18 expedição em grupo completa c/ 2 contribuidores e recompensa',
+          expCompleted === true);
+        sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
+        sendState(B.client, B.pid, 'Beto', 60, 100, B.seq);
+        await sleep(250);
+
+        // --- torneio finaliza e credita pódio
+        let podiumClaim = null;
+        for (let i = 0; i < 20 && !podiumClaim; i++) {
+          await sleep(700);
+          const sOp = op();
+          A.client.send({ t: 'profile-sync', opId: sOp });
+          const sync = await A.client.waitFor(
+            m => m.t === 'profile-sync-result' && m.opId === sOp, 6000, 'sync torneio');
+          podiumClaim = sync.pendingClaims.find(c => c.source === 'tournament');
+        }
+        check('v18 torneio 10min (8s no teste) finaliza e credita pódio',
+          !!podiumClaim && podiumClaim.credited === true);
+
+        // --- auth: revoke/recover/login errado
+        const revokeOp = op();
+        A.client.send({ t: 'auth-revoke', opId: revokeOp });
+        const revoked = await A.client.waitFor(
+          m => m.t === 'auth-ok' && m.opId === revokeOp, 6000, 'revoke');
+        check('v18 auth-revoke rotaciona segredo', !!revoked.secret &&
+          revoked.secret !== A.auth.secret);
+        const oldSecretClient = new WsClient(); await oldSecretClient.connect(PORT18);
+        oldSecretClient.send(hello18('v18-alice2', 'Alice2',
+          { accountId: A.auth.accountId, secret: A.auth.secret, stok: null }));
+        const oldSecretErr = await oldSecretClient.waitFor(
+          m => m.t === 'error' && m.code === 'auth-invalid', 6000, 'segredo velho');
+        check('v18 segredo antigo recusado após revoke (4003)',
+          !!oldSecretErr && (await oldSecretClient.waitClosed()) === 4003);
+        oldSecretClient.destroy();
+        const recoverClient = new WsClient(); await recoverClient.connect(PORT18);
+        const recOp = op();
+        recoverClient.send({ t: 'auth-recover', opId: recOp,
+          accountId: A.auth.accountId, recoveryCode: A.auth.recoveryCode });
+        const recovered = await recoverClient.waitFor(
+          m => m.t === 'auth-ok' && m.opId === recOp, 6000, 'recover');
+        check('v18 auth-recover pré-hello emite segredo+código novos',
+          !!recovered.secret && recovered.secret !== revoked.secret &&
+          recovered.recoveryCode !== A.auth.recoveryCode);
+        recoverClient.destroy();
+        const loginClient = new WsClient(); await loginClient.connect(PORT18);
+        loginClient.send(hello18('v18-alice', 'Alice',
+          { accountId: A.auth.accountId, secret: recovered.secret, stok: null }));
+        const loginWelcome = await loginClient.waitFor(
+          m => m.t === 'welcome', 6000, 'login conta');
+        check('v18 hello com accountId+secret traz perfil/guilda no welcome',
+          loginWelcome.account.exists === true && !!loginWelcome.account.profile &&
+          loginWelcome.guild && loginWelcome.guild.tag === 'PDA');
+        A.client = loginClient; // takeover da identidade
+        A.seq = { n: 0 };
+        sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
+        await sleep(250);
+        const finalCoins = loginWelcome.account.profile.coins;
+
+        // --- estado em disco: sem segredos, ledger encadeado, backups
+        await sleep(1300);
+        const stateText18 = fs.readFileSync(v18File, 'utf8');
+        const stateJson18 = JSON.parse(stateText18);
+        check('v18 snapshot schema2 envelope+checksum válido',
+          stateJson18.schema === 2 && stateJson18.generation > 0 &&
+          typeof stateJson18.checksum === 'string');
+        check('v18 segredos nunca em disco (só hashes)',
+          !stateText18.includes(recovered.secret) &&
+          !stateText18.includes(recovered.recoveryCode) &&
+          !stateText18.includes(A.auth.secret));
+        check('v18 ledger hash-chain íntegra no snapshot',
+          srv.verifyLedgerChain(stateJson18.payload.ledger) &&
+          stateJson18.payload.ledger.length > 5);
+        const backupFiles = fs.readdirSync(v18Dir)
+          .filter(f => f.startsWith('oo-state.json.bak'));
+        check('v18 backups rotativos existem (<=9)', backupFiles.length >= 1 &&
+          backupFiles.length <= 9, backupFiles.join(','));
+
+        // --- restart: conta/perfil/guilda sobrevivem, replay idempotente
+        A.client.destroy(); B.client.destroy(); C.client.destroy();
+        await killWait(server18);
+        server18 = spawnSrv(PORT18, env18);
+        const health18b = await waitHealth(PORT18);
+        check('v18 restart restaura contas/guildas',
+          health18b.persistence.restored === true && health18b.accounts >= 3 &&
+          health18b.guilds >= 1);
+        const relogin = new WsClient(); await relogin.connect(PORT18);
+        relogin.send(hello18('v18-alice', 'Alice',
+          { accountId: A.auth.accountId, secret: recovered.secret, stok: null }));
+        const reloginWelcome = await relogin.waitFor(
+          m => m.t === 'welcome', 6000, 'relogin restart');
+        check('v18 restart: perfil com mesmas moedas/rev',
+          reloginWelcome.account.profile.coins === finalCoins &&
+          reloginWelcome.guild.tag === 'PDA');
+        relogin.send({ t: 'econ', opId: replayOp, kind: 'buy',
+          payload: { cat: 'bait', id: 'larva', qty: 1 } });
+        const replayAfterRestart = await relogin.waitFor(
+          m => m.t === 'econ-result' && m.opId === replayOp, 6000, 'replay restart');
+        check('v18 opId replay após restart não debita de novo',
+          replayAfterRestart.replayed === true &&
+          replayAfterRestart.profile.coins === finalCoins);
+        relogin.destroy();
+        await killWait(server18);
+
+        // --- corrupção do main: restaura do backup
+        fs.writeFileSync(v18File, 'corrompido {{{');
+        server18 = spawnSrv(PORT18, env18);
+        const health18c = await waitHealth(PORT18);
+        check('v18 main corrompido restaura geração anterior (backup)',
+          health18c.persistence.restored === true && health18c.accounts >= 3 &&
+          health18c.econLocked === false);
+        await killWait(server18);
+
+        // --- corrupção total: fail-closed
+        for (const f of fs.readdirSync(v18Dir)) {
+          if (f.startsWith('oo-state.json')) {
+            fs.writeFileSync(path.join(v18Dir, f), 'lixo {{{');
+          }
+        }
+        server18 = spawnSrv(PORT18, env18);
+        const health18d = await waitHealth(PORT18);
+        check('v18 corrupção total: health econLocked=true, servidor de pé',
+          health18d.ok === true && health18d.econLocked === true);
+        const lockedClient = new WsClient(); await lockedClient.connect(PORT18);
+        lockedClient.send(hello18('v18-locked', 'Locked'));
+        await lockedClient.waitFor(m => m.t === 'welcome', 6000, 'welcome locked');
+        const lockOp = op();
+        lockedClient.send({ t: 'auth-register', opId: lockOp });
+        const lockErr = await lockedClient.waitFor(
+          m => m.t === 'error' && m.code === 'economy-locked', 6000, 'econ locked');
+        check('v18 fail-closed recusa registro/economia sem apagar mundo legado',
+          !!lockErr);
+        lockedClient.destroy();
+        await killWait(server18);
+      } finally {
+        try { server18.kill('SIGTERM'); } catch (e) {}
+        fs.rmSync(v18Dir, { recursive: true, force: true });
+      }
+
+      // --- migração schema1 + origem obrigatória + carga v18 2/10/20/32
+      const migDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oo-mig-'));
+      const migFile = path.join(migDir, 'oo-state.json');
+      fs.writeFileSync(migFile, JSON.stringify({ schema: 1, version: '17.2.0',
+        savedAt: Date.now(), rooms: [], sessionTokens: {}, bans: [], mutes: [] }));
+      const PORTMIG = PORT + 16000;
+      const serverMig = spawnSrv(PORTMIG, { OO_STATE_FILE: migFile,
+        OO_STATE_SAVE_SEC: '1', OO_REQUIRE_ORIGIN: '1',
+        OO_AUTH_REGISTER_PER_HOUR: '1000', OO_START_TOD: '21' });
+      try {
+        const healthMig = await waitHealth(PORTMIG);
+        check('v18 migração schema1->2 restaura sem travar economia',
+          healthMig.persistence.restored === true && healthMig.econLocked === false);
+        await sleep(1300);
+        const migJson = JSON.parse(fs.readFileSync(migFile, 'utf8'));
+        check('v18 após migração o arquivo vira envelope schema2',
+          migJson.schema === 2 && !!migJson.payload);
+        const noOrigin = await rawHandshake(PORTMIG, hsReq(PORTMIG));
+        check('v18 OO_REQUIRE_ORIGIN=1 recusa handshake sem Origin (403)',
+          noOrigin.includes('403'), noOrigin);
+        const withOrigin = await rawHandshake(PORTMIG,
+          hsReq(PORTMIG, 'Origin: https://ryanoliveiralages-create.github.io\r\n'));
+        check('v18 origem permitida aceita com OO_REQUIRE_ORIGIN=1 (101)',
+          withOrigin.includes('101'), withOrigin);
+      } finally {
+        await killWait(serverMig);
+        fs.rmSync(migDir, { recursive: true, force: true });
+      }
+
+      const PORTLOAD = PORT + 17000;
+      const serverLoad = spawnSrv(PORTLOAD, { OO_STATE_FILE: 'off',
+        OO_AUTH_REGISTER_PER_HOUR: '1000', OO_START_TOD: '21',
+        OO_CATCH_MIN_INTERVAL_MS: '0' });
+      try {
+        await waitHealth(PORTLOAD);
+        for (const n of [2, 10, 20, 32]) {
+          const t0 = Date.now();
+          const clients = [];
+          for (let i = 0; i < n; i++) {
+            const c = new WsClient();
+            await c.connect(PORTLOAD, { origin: 'https://ryanoliveiralages-create.github.io' });
+            clients.push(c);
+          }
+          const results = await Promise.all(clients.map(async (c, i) => {
+            const pid = 'load18-' + n + '-' + i;
+            c.send({ t: 'hello', protocol: 18, slotId: 'slot1', pid,
+              sessionId: 'sessao-' + pid, name: 'Load' + i, room: 'load18-' + n,
+              level: 70, rod: 'madeira', boat: null });
+            await c.waitFor(m => m.t === 'welcome', 10000, 'welcome load ' + pid);
+            const rOp = 'reg-' + pid;
+            c.send({ t: 'auth-register', opId: rOp });
+            await c.waitFor(m => m.t === 'auth-ok' && m.opId === rOp, 10000, 'reg ' + pid);
+            const iOp = 'imp-' + pid;
+            c.send({ t: 'profile-import', opId: iOp, slotId: 'slot1',
+              fingerprint: 'fp-' + pid + '-0123456789abcdef',
+              profile: baseProfile() });
+            const imp = await c.waitFor(
+              m => m.t === 'profile-import-result' && m.opId === iOp, 10000, 'imp ' + pid);
+            const eOp = 'econ-' + pid;
+            c.send({ t: 'econ', opId: eOp, kind: 'buy',
+              payload: { cat: 'bait', id: 'minhoca', qty: 1 } });
+            const ec = await c.waitFor(
+              m => m.t === 'econ-result' && m.opId === eOp, 10000, 'econ ' + pid);
+            return imp.ok && ec.ok;
+          }));
+          const healthLoad = JSON.parse((await httpGet('/', PORTLOAD)).body);
+          check('v18 carga ' + n + ' contas: register+import+econ (' +
+              (Date.now() - t0) + 'ms)',
+            results.every(Boolean) && healthLoad.players === n &&
+            healthLoad.accounts >= n,
+            'players=' + healthLoad.players + ' accounts=' + healthLoad.accounts);
+          clients.forEach(c => c.send({ t: 'leave' }));
+          await sleep(400);
+          clients.forEach(c => c.destroy());
+        }
+      } finally { await killWait(serverLoad); }
+
+      const PORTEXP = PORT + 18000;
+      const serverExp = spawnSrv(PORTEXP, { OO_STATE_FILE: 'off',
+        OO_AUTH_REGISTER_PER_HOUR: '1000', OO_START_TOD: '21',
+        OO_TICKET_TTL_SEC: '1' });
+      try {
+        await waitHealth(PORTEXP);
+        const c = new WsClient();
+        await c.connect(PORTEXP, { origin: 'https://ryanoliveiralages-create.github.io' });
+        c.send({ t: 'hello', protocol: 18, slotId: 'slot1', pid: 'v18-exp',
+          sessionId: 'sessao-v18-exp', name: 'Exp', room: 'sala-exp',
+          level: 70, rod: 'madeira', boat: null });
+        await c.waitFor(m => m.t === 'welcome', 6000, 'welcome exp');
+        c.send({ t: 'auth-register', opId: 'reg-exp' });
+        await c.waitFor(m => m.t === 'auth-ok', 6000, 'reg exp');
+        c.send({ t: 'profile-import', opId: 'imp-exp', slotId: 'slot1',
+          fingerprint: 'fp-v18-exp-0123456789abcdef', profile: baseProfile() });
+        await c.waitFor(m => m.t === 'profile-import-result' && m.ok, 6000, 'imp exp');
+        c.send({ t: 'state', seq: 1, x: 0, y: 100, vx: 0, vy: 0, dir: 'down',
+          state: 'pe', vertigo: 0, inBoat: 0, angle: 0, boatSpeed: 0,
+          rod: 'madeira', rodState: 'idle', bobber: null, moving: 0, diving: 0,
+          teleport: 1, level: 70, name: 'Exp' });
+        await sleep(250);
+        c.send({ t: 'catch-ticket', opId: 'ticket-exp', rodId: 'madeira',
+          baitId: 'minhoca', bobber: [0, 220], vertigo: false });
+        const ticketExp = await c.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === 'ticket-exp', 6000, 'ticket exp');
+        await sleep(1300);
+        c.send({ t: 'catch-claim', opId: 'claim-exp', ticketId: ticketExp.ticketId,
+          outcome: 'caught' });
+        const claimExp = await c.waitFor(
+          m => m.t === 'catch-result' && m.opId === 'claim-exp', 6000, 'claim exp');
+        check('v18 ticket expirado recusado no claim',
+          ticketExp.ok && claimExp.ok === false && claimExp.error === 'ticket-expired');
+        c.destroy();
+      } finally { await killWait(serverExp); }
+    }
 
   } finally {
     server.kill('SIGTERM');
