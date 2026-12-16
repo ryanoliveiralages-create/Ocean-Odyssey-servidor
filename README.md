@@ -1,0 +1,497 @@
+# Ocean Odyssey — Servidor Multiplayer (v17.1.0)
+
+Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
+do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
+da **Bolsa Fantasma** e da meta coletiva de cada sala. Todo mundo na mesma
+sala vê **o mesmo mundo**, sem depender de um jogador "líder". Na v16 ele
+também impõe o **filtro de chat/nomes**, valida a **Serpente Anciã** (só na
+janela da Bolsa), avisa a **morte neon** e guarda as **trocas entre
+jogadores em escrow** (varas nunca são negociáveis — imposto no servidor).
+
+- **Node.js ≥ 18, zero dependências** (só biblioteca padrão: `http` + `crypto`).
+  O WebSocket (RFC 6455) é implementado no próprio `server.js`.
+- Não precisa de `npm install` — não há nada para instalar.
+- O save/inventário de cada jogador continua no celular dele. O servidor
+  **não guarda save** e não conhece moedas: ele cuida do mundo
+  compartilhado, da presença, do chat filtrado, da validação de capturas
+  especiais e do escrow das trocas (ofertas/confirmações/commit), com
+  validação. **Limite honesto:** como o inventário vive no cliente, o
+  servidor não prova criptograficamente que o jogador possui o item
+  ofertado — o escrow garante formato, atomicidade, idempotência e
+  auditoria das mensagens; quem aplica a troca no inventário é o cliente,
+  só ao receber o `trade-commit` (deduplicando pelo `commitId`).
+
+---
+
+## 1. Rodar no seu computador (teste local)
+
+Precisa do [Node.js](https://nodejs.org) 18 ou mais novo instalado.
+
+```bash
+cd Ocean_Odyssey_SERVIDOR
+npm start
+```
+
+Saída esperada:
+
+```
+[ocean-odyssey] servidor v17.1.0 ouvindo em 0.0.0.0:8080 (health: GET /)
+```
+
+Confira no navegador: `http://localhost:8080/` → deve mostrar algo como
+`{"ok":true,"service":"ocean-odyssey-server",...,"rooms":0,"players":0,...}`.
+
+Para rodar os testes automatizados (2+ clientes simulados conversando com o
+servidor de verdade):
+
+```bash
+npm test
+```
+
+> ⚠️ Rodando só no seu computador, **só aparelhos na sua rede Wi-Fi** conseguem
+> conectar (`ws://SEU-IP-LOCAL:8080`), e o jogo hospedado em HTTPS (GitHub
+> Pages) **não aceita `ws://` sem criptografia** — para jogar com amigos pela
+> internet, hospede o servidor (passos 2–4) e use a URL `wss://`.
+
+---
+
+## 2. Hospedar grátis no Render (recomendado para começar)
+
+1. Suba esta pasta (`Ocean_Odyssey_SERVIDOR`) para um repositório no GitHub
+   (pode ser um repositório só do servidor, separado do jogo).
+2. Crie conta em [render.com](https://render.com) (dá para entrar com o GitHub).
+3. **New → Web Service** e conecte o repositório.
+4. Preencha:
+   - **Name:** `ocean-odyssey-server` (esse nome vira parte da URL)
+   - **Runtime:** Node
+   - **Build Command:** *(deixe vazio — não há dependências)*
+   - **Start Command:** `npm start`
+   - **Instance Type:** Free
+   - Se o repositório tiver outras pastas, ajuste **Root Directory** para a
+     pasta do servidor.
+5. **Create Web Service** e espere o deploy ficar "Live".
+6. Sua URL será algo como `https://ocean-odyssey-server.onrender.com`.
+   Abra no navegador: deve responder o JSON de health (`"ok":true`).
+7. A URL para colar no jogo é a mesma, trocando `https://` por `wss://`:
+   **`wss://ocean-odyssey-server.onrender.com`**
+
+> Também existe um `render.yaml` nesta pasta: em **New → Blueprint** o Render
+> lê esse arquivo e já cria o serviço configurado.
+
+**Limite honesto do plano grátis do Render:** o servidor **dorme** depois de
+~15 minutos sem ninguém conectado. O primeiro jogador a entrar acorda o
+servidor, mas isso leva **~30–60 segundos** (o jogo vai mostrar "conectando"
+nesse tempo) e **as salas são recriadas do zero** (mundo/meta resetam — o save
+de cada jogador, que fica no celular, não é afetado). Enquanto houver gente
+jogando, ele não dorme. Para nunca dormir, o plano pago mais barato do Render
+resolve.
+
+## 3. Hospedar no Railway
+
+1. Conta em [railway.app](https://railway.app) (login com GitHub).
+2. **New Project → Deploy from GitHub repo** e escolha o repositório.
+   Se o servidor estiver numa subpasta, em **Settings → Root Directory**
+   aponte para ela.
+3. O Railway detecta Node e usa `npm start` sozinho (não há build).
+4. Em **Settings → Networking → Public Networking**, clique em
+   **Generate Domain** para ganhar uma URL pública
+   (`https://algo.up.railway.app`).
+5. URL do jogo: troque `https://` por `wss://` → `wss://algo.up.railway.app`.
+
+**Limite honesto:** o Railway não tem plano grátis permanente — é crédito
+inicial e depois ~US$ 5/mês. Em troca, não dorme.
+
+## 4. Hospedar numa VPS (controle total)
+
+Qualquer VPS Linux barata serve (o servidor é leve: 1 processo Node).
+
+```bash
+# na VPS, com Node >= 18 instalado:
+git clone <seu-repositorio> ocean-server
+cd ocean-server/Ocean_Odyssey_SERVIDOR   # ajuste a pasta
+PORT=8080 npm start
+```
+
+Para manter rodando após fechar o terminal, use `systemd` ou `pm2`:
+
+```bash
+npm install -g pm2
+pm2 start server.js --name ocean-odyssey
+pm2 save && pm2 startup
+```
+
+**Importante:** o jogo roda em HTTPS, então o navegador exige **`wss://`**
+(WebSocket com TLS). Numa VPS você precisa de um domínio + certificado.
+O caminho mais simples é colocar o [Caddy](https://caddyserver.com) na frente
+(ele tira o certificado sozinho):
+
+```
+# /etc/caddy/Caddyfile
+servidor.seudominio.com {
+    reverse_proxy localhost:8080
+}
+```
+
+Aí a URL do jogo é `wss://servidor.seudominio.com`. (Com nginx também dá:
+`proxy_pass http://localhost:8080` + `proxy_http_version 1.1` +
+headers `Upgrade`/`Connection` + certificado via Certbot.)
+
+---
+
+## 5. Conectar o jogo (dois celulares na mesma sala)
+
+1. No jogo, abra as **configurações do multiplayer/servidor** e cole a URL
+   `wss://...` do seu servidor (passos 2–4).
+2. Escolha um **código de sala** (ex.: `sala-dos-amigos`) — 3 a 24 caracteres,
+   só letras minúsculas, números, `-` e `_`, começando com letra ou número.
+3. Seu amigo faz o mesmo: **mesma URL + mesmo código de sala** = mesmo mundo.
+   Códigos diferentes = mundos separados (cada sala tem seu relógio, clima,
+   eventos e meta).
+4. Se a conexão cair (trocar de app, Wi-Fi falhar), o jogador fica na sala
+   por **20 segundos** marcado como reconectando; voltando nesse tempo, ele
+   continua de onde estava, sem sair/entrar de novo.
+
+---
+
+## 6. Variáveis de ambiente
+
+Todas opcionais — sem nenhuma, valem os números do jogo. Veja `.env.example`.
+
+| Variável | Padrão | O que faz |
+|---|---|---|
+| `PORT` | `8080` | Porta. **Não defina no Render/Railway** (eles injetam). |
+| `HOST` | `0.0.0.0` | Interface de escuta. |
+| `OO_START_TOD` | `8` | Hora inicial do mundo ao criar a sala (0–24). |
+| `OO_TOD_RATE` | `0.045` | Horas de jogo por segundo real (24h ≈ 533s). |
+| `OO_FIRST_EVENT_SEC` | `90` | Segundos até o 1º evento oceânico da sala. |
+| `OO_EVENT_GAP_MIN_SEC` / `OO_EVENT_GAP_MAX_SEC` | `180` / `300` | Intervalo sorteado entre eventos. |
+| `OO_EVENT_CHANCE` | `0.75` | Chance do evento acontecer no sorteio do intervalo. |
+| `OO_EVENT_GUARANTEE_SEC` | `720` | Garante um evento pelo menos a cada 720s (rotação). |
+| `OO_WHIRLPOOL_COOLDOWN_SEC` | `300` | Cooldown entre redemoinhos de Vertigo. |
+| `OO_WHIRLPOOL_FIRST_SEC` | = cooldown | Segundos até o 1º redemoinho da sala. |
+| `OO_WHIRLPOOL_DURATION_SEC` | `150` | Duração do redemoinho. |
+| `OO_AURORA_DENOMINATOR` | `169` | Aurora: chance 1/169 ao entrar na noite. |
+| `OO_WEATHER_MIN_SEC` / `OO_WEATHER_MAX_SEC` | `110` / `200` | Intervalo de troca do clima global. |
+| `OO_GRACE_SEC` | `20` | Tempo para reconectar sem sair da sala. |
+| `OO_ROOM_TTL_SEC` | `60` | Sala vazia é apagada após isso (mundo/meta resetam). |
+| `OO_MAX_PLAYERS_PER_ROOM` | `32` | Teto de jogadores por sala. |
+| `OO_ANCHORS_JSON` | âncoras do jogo | JSON com as âncoras de região (ver abaixo). |
+| `OO_EVENT_DURATION_SEC` | `0` (usa a def) | Força a duração de todos os eventos (testes). |
+| `ALLOWED_ORIGINS` | GitHub Pages do jogo + localhost | Origens permitidas no handshake WebSocket (ver §8.1). |
+| `OO_REQUIRE_ORIGIN` | `0` | `1` = recusar handshake sem header `Origin`. |
+| `OO_ALLOW_TEST_EVENTS` | `0` | `1` = permite pedir redemoinho/evento de teste (só desenvolvimento). |
+| `OO_GHOSTBAG_CYCLE_SEC` / `OO_GHOSTBAG_ACTIVE_SEC` | `1800` / `600` | Bolsa Fantasma: ciclo/janela ativa. **Só p/ testes** — em produção NÃO defina: o cliente solo/broker usa sempre 30/10min e o servidor divergiria dele. |
+| `OO_TRADE_REQ_TIMEOUT_SEC` | `60` | Prazo p/ aceitar um pedido de troca. |
+| `OO_TRADE_TIMEOUT_SEC` | `180` | Prazo da troca aceita até o commit. |
+| `OO_TRADE_COMMIT_KEEP_SEC` | `600` | Tempo que o commit fica guardado p/ responder confirm duplicado (idempotência). |
+| `OO_HELLO_TIMEOUT_SEC` | `15` | Prazo para enviar o `hello` após conectar. |
+| `OO_MAX_CONNECTIONS` | `512` | Teto global de conexões WebSocket simultâneas. |
+
+As **âncoras de região** (onde os eventos oceânicos nascem, num anel ao redor
+da ilha) já vêm com as coordenadas reais das 16 regiões do jogo. Para mudar:
+
+```
+OO_ANCHORS_JSON=[{"id":"porto","name":"Porto Inicial","x":0,"y":0,"radius":260}]
+```
+
+---
+
+## 7. Como o mundo funciona (autoridade do servidor)
+
+Cada sala é um mundo independente, criado quando o primeiro jogador entra e
+apagado 60s depois de esvaziar:
+
+- **Relógio (`tod`):** começa às 8h e avança 0,045h por segundo real
+  (um dia inteiro ≈ 533s). Noite = 19h30 às 5h.
+- **Clima global:** sorteado a cada 110–200s entre Ensolarado, Nublado,
+  Chuvoso, Tempestade, Neblina, Ventania e Nevasca (com pesos; não repete o
+  mesmo duas vezes seguidas, na prática).
+- **Aurora Borealis:** ao **entrar** na noite (19h30), sorteio de **1/169**
+  para a noite toda; termina às 5h. O **Totem de Aurora** (`aurora-totem`)
+  ativa na hora se for noite — o servidor valida e recusa de dia ou se já
+  estiver ativa. (Sala criada já de noite não sorteia na criação: só no
+  próximo pôr do sol — ou via totem.)
+- **Eventos oceânicos:** um por vez, em rotação — `cardume` (150s),
+  `redemoinho` (120s), `bioluminescente` (180s, **só à noite**; de dia pula
+  para o próximo), `criatura_rara` (150s). O primeiro vem ~90s após a sala
+  nascer (sempre acontece); depois, intervalos sorteados de 180–300s com 75%
+  de chance, com garantia de um evento pelo menos a cada 720s. A posição é
+  sorteada pelo servidor num anel ao redor de uma ilha (na água, fora da
+  areia). Quem entra no meio recebe o evento ativo no `welcome`.
+- **Redemoinho de Vertigo (`whirlpool`):** nasce no oceano, longe das ilhas,
+  raio 78, dura 150s, com 300s de cooldown entre um e outro. Entrada tardia
+  recebe o ativo no `welcome`. No protocolo, inativo vai como `null`
+  (o próximo horário vai em `whirlpoolNextAt`); ativo vai como objeto.
+  O **botão de teste** ("Invocar Redemoinho Próximo"), conectado, pede ao
+  servidor (`{t:"whirlpool-test"}`): por padrão o servidor **recusa**
+  (`test-event-disabled`) — o evento nunca nasce local fingindo que valeu
+  para a sala. Só com `OO_ALLOW_TEST_EVENTS=1` (desenvolvimento) ele cria,
+  perto de quem pediu, para a sala toda. O mesmo vale para
+  `{t:"test-event"}` (evento oceânico).
+- **Meta coletiva (`goal`):** o servidor conta as capturas (`catch`) de todo
+  mundo, uma vez por evento, e mantém a participação por jogador.
+- **Bolsa Fantasma (`ghostBag`):** agenda global determinística — ciclo de
+  30min alinhado ao relógio (epoch), ativa nos primeiros 10min, câmara de
+  Vertigo sorteada por hash do ciclo, **nunca** a sala do meio (1), a mini
+  cidade do Oráculo (3) nem o spawn (21). É a **mesma conta do cliente**
+  (solo/broker chegam ao mesmo resultado sem servidor); conectado, o campo
+  `ghostBag` do servidor é a autoridade. Vai no `welcome` e em todo `world`,
+  e a transição ativa/inativa é transmitida na hora. A **Serpente Anciã de
+  Vertigo** só é aceita/contada/retransmitida com a Bolsa ativa — fora da
+  janela, `serpente-invalid`. Jogador em Vertigo parado dentro da poça neon
+  ativa por >1,5s recebe o evento `neon-death` (1x por entrada na poça).
+- **Filtro de chat/nomes:** lista PT+EN (palavrões, insultos, termos sexuais
+  e discriminatórios) com normalização anti-bypass (acentos, leetspeak
+  0/1/3/4/5/7/@/$, letras repetidas, espaços/símbolos entre letras) e
+  whitelist de palavras comuns (computador, escuta, disputa, reputação,
+  canal, análise...). Chat barrado **não é retransmitido** — só o remetente
+  recebe `chat-filtered`. Nome barrado vira **"Pescador"** p/ todo mundo e o
+  dono recebe `name-filtered` (1x por nome tentado). Os limites de taxa
+  continuam valendo. Limite honesto: filtro por lista barra o óbvio e as
+  variantes comuns; não é infalível nem substitui moderação humana.
+- **Trocas em escrow:** o servidor guarda o estado da troca (uma por
+  jogador): pedido (`trade-req`, 60s) → aceite → ofertas validadas e
+  guardadas (`trade-offer`, máx. 8 itens; peixe/material/lamparina/poção/
+  isca/mapa do tesouro, quantidades 1–999 nos empilháveis) → confirmações
+  (`trade-confirm`) **na mesma versão** — mudar a oferta zera as
+  confirmações dos dois → commit atômico (`trade-commit` p/ cada um, com
+  `give`/`get` invertidos e `commitId` estável; confirm duplicado devolve o
+  mesmo commit). Cancelar/recusar/desconectar/timeout (180s) gera
+  `trade-abort`. **Varas nunca entram:** item `kind:"rod"` (ou desconhecido)
+  rejeita a oferta inteira no servidor (`trade-item-forbidden`). Commits vão
+  p/ uma auditoria em memória (últimos 500) + linha de log.
+- **Presença:** estado de cada jogador retransmitido com validação
+  (coordenadas limitadas a ±9000, velocidade a 900px/s, salto impossível
+  "puxado" para o máximo plausível, limites de taxa — ver protocolo).
+
+O estado do mundo é enviado a cada **2 segundos** e **imediatamente** em
+qualquer mudança (clima, Aurora, evento, redemoinho), sempre com `rev`
+crescente para o cliente descartar mensagem velha.
+
+---
+
+## 8. Protocolo (JSON sobre WebSocket)
+
+Mensagens de texto JSON. Limite de **64KB** por mensagem (maior = descartada,
+a conexão continua). JSON inválido é ignorado. Timestamps do servidor
+(`serverTs`, `startedAt`, `endsAt`, `nextEventAt`, `nextAt`) são **epoch em
+milissegundos**.
+
+### Cliente → servidor
+
+| Mensagem | Campos | Observações |
+|---|---|---|
+| `hello` | `pid`, `sessionId`, `name`, `room`, `level`, `appearance:{o,sk,ha,ht,hs,g,fc,om,pm,pc,bm,ac}`, `rod`, `boat`, `lantern` | Primeira mensagem obrigatória. `pid` estável = identidade (reconexão com o mesmo `pid` substitui o socket antigo, sem duplicar e sem anunciar saída/entrada). `sessionId` é o id da sessão atual do cliente (usado como id do remoto e alvo de trocas); se ausente/inválido, vale o `pid`. |
+| `state` | `seq`, `x`, `y`, `vx`, `vy`, `dir`, `state`, `vertigo`, `inBoat`, `boat`, `angle`, `boatSpeed`, `rod`, `lastRod`, `rodState`, `bobber:[x,y]\|null`, `moving`, `diving`, `teleport`, `suit`, `mask`, `tank`, `lantern`, `appearance`, `level`, `name` | Presença completa (~10Hz; teto 30/s) — **todos** os campos são validados, guardados e retransmitidos no snapshot. `seq` inteiro crescente obrigatório — velho/duplicado é descartado (pode recomeçar após reconectar). Flags aceitam `1` ou `true`. `teleport:1` em viagem rápida/respawn libera o anti-salto (mudar `vertigo` também); sem isso, salto impossível sofre clamp suave. |
+| `chat` | `mid`, `text` | Máx. 120 caracteres (o que o cliente envia/consome), 3 mensagens/3s. Passa pelo filtro de linguagem: barrada, não retransmite e o remetente recebe `chat-filtered`. Ecoa para todos, inclusive o remetente (deduplique por `mid`). |
+| `whirlpool-test` / `test-event` | — | Botão de teste: recusado (`test-event-disabled`) salvo `OO_ALLOW_TEST_EVENTS=1`. |
+| `event` | `kind`, `eid`, `...dados` | Ver abaixo. Teto 30/5s, deduplicado por (`pid`, `eid`). |
+| `aurora-totem` | — | Pede Aurora; o servidor valida a noite. |
+| `leave` | — | Saída definitiva (sem grace) e fecha a conexão. |
+| `ping` | `ts` | Responde `pong` com o mesmo `ts` + `serverTs`. |
+
+**Eventos (`kind`) aceitos:** `catch`, `trade-req`, `trade-accept`,
+`trade-decline`, `trade-offer`, `trade-confirm`, `trade-cancel`,
+`goal-sync-req`, `world-sync-req`. Só os campos que o cliente usa são
+retransmitidos, validados (`catch`: `fish`, `fishId`, `rarity`, `mut`, `kg`,
+`n2`/`copies`, `x`, `y`, `v`; `trade-*`: `to`, `tid` e, no `trade-offer`,
+`items:[{kind,id,uid?,qty,label,data?}]`).
+O `from` oficial é sempre o `pid` de quem enviou. `world-state`,
+`goal-state` e `room-close` vindos de cliente são **recusados**
+(`server-authoritative`): mundo e meta são do servidor.
+
+- `catch`: `copies` ou `n2` (inteiro 1–4) conta na meta coletiva **uma vez
+  por `eid`**; retransmitido aos outros + `goal-state` oficial para todos.
+- `trade-*` exige `to` válido (pid **ou** sessionId) e `tid`. O pedido é
+  entregue ao destinatário; a partir do aceite o **servidor guarda o estado**
+  e transmite `trade-state {tid, status, a, b, peer, offers:{pid:items},
+  confirmed:{pid:bool}, version, expiresAt}` p/ os dois a cada mudança.
+  `trade-offer` valida os itens (kinds `fish|material|lantern|potion|bait|
+  treasureMap`, máx. 8, qty 1–999 nos empilháveis, dados do peixe saneados
+  com label regenerado, lamparina `lamp_*`, mapa com `tier` 1–5, uid único);
+  `kind:"rod"` ou desconhecido → `trade-item-forbidden` (oferta inteira
+  rejeitada). Mudar a oferta incrementa `version` e zera as confirmações;
+  `trade-confirm` com versão velha → `trade-version-mismatch`. Os dois
+  confirmando a mesma versão → `trade-commit {tid, commitId, version, peer,
+  give, get}` p/ cada um (confirm duplicado reenvia o mesmo commit por
+  10min). Recusar/cancelar/desconectar/timeout → `trade-abort {tid, reason}`
+  (`declined|cancelled|disconnect|timeout`). Uma troca por jogador
+  (`trade-busy`), pedido expira em 60s, troca aceita em 180s, pedidos têm
+  limite de taxa. Fora da sala → `player-not-found`; reconectando (grace) →
+  `player-unavailable`; sem `to`/`tid` → `invalid-event`. (Compat: o formato
+  antigo de oferta de 1 peixe `offer:{uid,fishId,label}` continua aceito.)
+- `goal-sync-req`: responde só para você um evento `goal-state` do servidor.
+- `world-sync-req`: responde só para você a mensagem `world` atual.
+
+### Servidor → cliente
+
+| Mensagem | Campos |
+|---|---|
+| `welcome` | `pid`, `room`, `worldId`, `serverTs`, `rev`, `world`, `players[]` (snapshot completo, **inclui você**), `goal` |
+| `player-join` | `player` (snapshot) |
+| `player-leave` | `pid`, `sessionId`, `cid` |
+| `player-state` | `player` (snapshot validado), `serverTs` — também avisa `stale:true`/`presence:"reconnecting"` quando alguém cai e entra em grace (20s) |
+| `world` | `rev`, `serverTs`, `tod`, `weather`, `aurora`, `ev`, `nextEventAt`, `whirlpool`, `ghostBag`, `goal` — a cada 2s e em mudanças (incl. transição da Bolsa) |
+| `chat` | `from` (pid), `sessionId`, `name`, `text`, `mid`, `serverTs` |
+| `event` | `kind`, `eid`, `from` (pid), `fromSessionId`, `name`, `serverTs`, `...dados originais`. Do servidor (`from:"server"`): `goal-state`, `trade-state`, `trade-commit`, `trade-abort`, `neon-death` |
+| `pong` | `ts` (o seu), `serverTs` |
+| `error` | `code`, `message` — códigos: `invalid-room`, `invalid-pid`, `already-joined`, `room-full`, `session-in-use`, `session-replaced`, `not-joined`, `rate-limited`, `unknown-event`, `invalid-eid`, `invalid-event`, `player-not-found`, `player-unavailable`, `server-authoritative`, `test-event-disabled`, `whirlpool-active`, `event-active`, `not-night`, `aurora-active`, `unknown-message`, `chat-filtered`, `name-filtered`, `serpente-invalid`, `trade-item-forbidden`, `trade-busy`, `trade-not-found`, `trade-not-active`, `trade-closed`, `trade-version-mismatch` |
+
+**Snapshot de jogador** (`players[]`, `player-join`, `player-state`) — todos
+os campos que o cliente envia no `state` e consome na renderização remota:
+{pid, sessionId, cid, name, level,
+appearance:{o,sk,ha,ht,hs,g,fc,om,pm,pc,bm,ac}, rod, lastRod, boat,
+lantern, lt, x, y, vx, vy, dir, state, vertigo, inBoat, angle, boatSpeed, rodState,
+bobber, moving, diving, teleport, suit, mask, tank, seq, hasState, stale,
+presence, graceUntil, joinedAt, lastSeen}`.
+Flags vão como `0`/`1`. **Campo ausente é neutro/ausente, nunca inventado:**
+antes do primeiro `state`, `x`/`y` são `null` e `hasState:false`; sem
+equipamento informado, `rod`/`lastRod`/`suit` são `""`, `boat`/`mask`/`tank`/
+`level` são `null`. `presence` distingue `"online"` de `"reconnecting"`
+(grace de 20s, com `graceUntil`).
+
+> **Boia — formato canônico único: `bobber: [x, y]`** (array) ou `null`.
+> É o que o cliente atual envia e o que a renderização remota consome.
+> Na entrada o servidor aceita também o objeto legado `{x, y}`; na saída
+> (snapshot) emite **sempre** `[x, y]`.
+
+**Mundo** (`welcome.world` e campos da mensagem `world`):
+
+```json
+{
+  "tod": 20.35,
+  "weather": "Nublado",
+  "aurora": 0,
+  "ev": { "wid": "ev-3-a1b2c3", "defId": "cardume", "x": 1710, "y": -980,
+          "regionId": "palmeiras", "regionName": "Ilha das Palmeiras",
+          "startedAt": 1765000000000, "endsAt": 1765000150000, "seed": 123456 },
+  "nextEventAt": null,
+  "whirlpool": { "active": true, "x": 2751, "y": -2555, "radius": 78,
+                 "startedAt": 1765000000000, "endsAt": 1765000150000, "nextAt": null },
+  "ghostBag": { "active": true, "cycle": 998499, "chamber": 13,
+                "startsAt": 1797298200000, "endsAt": 1797298800000,
+                "x": 206, "y": -2834, "r": 129, "nextAt": 1797300000000 },
+  "goal": { "catches": 42, "parts": [ { "pid": "abc123", "n": "Marina", "c": 30 } ] }
+}
+```
+
+- `ev` é `null` sem evento ativo; `nextEventAt` é o horário previsto do
+  próximo (epoch ms) ou `null` enquanto há evento ativo.
+- `aurora` vai como **`1`/`0`** (o cliente compara `=== 1`/`=== 0`, igual ao
+  modo broker — boolean nunca aplicava).
+- `whirlpool` é **`null`** quando inativo (só assim o cliente desliga o
+  redemoinho local) e objeto quando ativo; `whirlpoolNextAt` diz quando o
+  próximo nasce.
+- `ghostBag` é a Bolsa Fantasma da autoridade: `{active, cycle, chamber,
+  startsAt, endsAt, x, y, r, nextAt}` — mesma agenda determinística do
+  cliente (ciclo 30min, ativa 10min, câmara nunca 1/3/21); `nextAt` é o
+  início do próximo ciclo. Presente ativa ou não.
+- `goal.parts` vem ordenado por capturas (maior primeiro): `pid`, `n` (nome),
+  `c` (capturas), **paginado em até 24 por snapshot** (`page`/`pages`) — o
+  cliente valida esse teto; páginas extras chegam como eventos `goal-state`.
+
+### Validação e limites
+
+- `room`: `/^[a-z0-9][a-z0-9_-]{2,23}$/` · `pid`/`sessionId`:
+  `/^[A-Za-z0-9_-]{4,64}$/` · nome até 24 caracteres · chat até 120 ·
+  `level` 1–100 · `mask`/`tank` 1–9 · `suit` ∈ `cold|thermal|omni` ·
+  `dir`/`state`/`rodState` só nos valores do jogo · ids (`rod`, `lastRod`,
+  `boat`, `lantern`, aparência) só `[A-Za-z0-9_-]`, cores (`o`, `pc`) só
+  `#rrggbb`, aparência nova (`g/fc/om/pm/bm/ac`) só nas whitelists do jogo.
+  Inválido mantém o valor anterior (ou ausente) — nunca inventa equipamento.
+- Coordenadas limitadas a ±9000; velocidade a 900px/s (`boatSpeed` a ±600);
+  deslocamento maior que o plausível (`900 × Δt + 60`px) é puxado para o
+  limite (clamp suave), salvo `teleport:1`, mudança de `vertigo` ou o
+  primeiro `state` após reconectar. Boia a mais de 900px de quem pesca é
+  descartada (`null`).
+- Taxas: `state` 30/s, `chat` 3/3s, `event` 30/5s, totem/teste limitados,
+  teto geral de 60 mensagens/s por conexão. Sala cheia (padrão 32, incluindo
+  quem está reconectando) recusa com `room-full`; reconectar não é barrado.
+- Sessão: mesmo `pid` = uma identidade. Reconectar substitui o socket antigo
+  (avisado com `session-replaced`, fechado com código 4001, sem voz e sem
+  remover a nova ao fechar), cancela o grace e não anuncia saída/entrada.
+  Trocas demais seguidas (duas abas brigando) são recusadas com
+  `session-in-use`. Sem `hello` em 15s a conexão é encerrada; ping de
+  protocolo a cada 30s; 90s sem atividade encerra (cai no grace de 20s, que
+  expira em `player-leave` — ninguém fica online para sempre).
+
+### 8.1 Segurança do WebSocket e origens (ALLOWED_ORIGINS)
+
+Handshake validado por inteiro: método `GET`, caminho `/` ou `/ws`, headers
+`Upgrade: websocket` + `Connection: upgrade`, `Sec-WebSocket-Version: 13`,
+`Sec-WebSocket-Key` de 16 bytes e **Origin na allowlist**. Frames de cliente
+precisam de máscara (RFC 6455), sem bits RSV, controle nunca fragmentado e
+≤125 bytes, mensagem ≤64KB (acima encerra com 1009), texto em UTF-8 válido
+(senão 1007), binário recusado (1003), fragmentação remontada, ping→pong e
+close respondido com close. **Em produção use sempre `wss://`** (Render/
+Railway/Caddy terminam o TLS); `ws://` só para teste local — o jogo em HTTPS
+nem aceita `ws://`.
+
+Por padrão só conectam o jogo publicado
+(`https://ryanoliveiralages-create.github.io`) e `localhost`/`127.0.0.1`
+(qualquer porta, para desenvolvimento). Para hospedar o jogo em outro
+endereço, configure a lista explicitamente — não deixe qualquer origem
+entrar em produção sem decidir isso:
+
+```
+ALLOWED_ORIGINS=https://seu-usuario.github.io,https://seu-dominio.com
+```
+
+Aceita origens exatas e curinga de subdomínio (`https://*.github.io`).
+`ALLOWED_ORIGINS=*` libera qualquer origem (só conscientemente, ex.: teste
+aberto). Handshake sem `Origin` (cliente não-navegador) é aceito por padrão;
+`OO_REQUIRE_ORIGIN=1` recusa. Os health checks HTTP do Render/Railway
+(`GET /`) não passam pela checagem de origem e continuam funcionando.
+
+### Health check
+
+`GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
+`"version":"17.1.0","rooms":N,"players":M,"online":X,"reconnecting":Y,`
+`"connections":C,"uptime":segundos}` — `players` inclui quem está no grace;
+`online`/`reconnecting` distinguem os dois estados.
+
+---
+
+## 9. Limites honestos (leia antes de divulgar)
+
+- **Tudo em memória, um processo só.** Reiniciar o servidor (deploy, queda,
+  plano grátis dormindo) apaga salas, mundos e metas. O save dos jogadores
+  **não** é afetado (fica no aparelho). **Não rode mais de uma instância/
+  réplica** — cada uma teria seus próprios mundos e os jogadores se
+  separariam sem perceber.
+- **Sem autenticação.** O `pid` é a identidade: quem souber o código da sala
+  entra; quem souber o `pid` de alguém pode se passar por ele naquela sala.
+  Para jogar entre amigos com código de sala "secreto", está ótimo; não é um
+  sistema anti-cheat nem serve para ranking público.
+- **Capturas são declaradas pelo cliente.** O servidor valida formato, taxa,
+  duplicidade e a janela da Serpente, mas não simula a pescaria — um cliente
+  modificado pode inventar captura comum para a meta/chat.
+- **Troca não prova posse.** O escrow garante o protocolo (ofertas guardadas,
+  confirmações na mesma versão, commit atômico/idempotente, auditoria,
+  varas proibidas), mas o inventário vive no cliente: um cliente modificado
+  pode ofertar o que não tem e/ou não aplicar o commit. Não é anti-cheat.
+- **Filtro de linguagem por lista** (PT+EN + normalização anti-bypass +
+  whitelist): barra o óbvio, mas sempre existe um jeito novo de escrever e
+  falso positivo é possível. Não substitui moderação humana.
+- **Bolsa/Serpente/neon validados pelo relógio e posição declarados:** a
+  agenda é determinística e igual p/ todos, mas a posição do jogador é
+  declarada pelo cliente (com clamp/anti-salto) — a morte neon do servidor
+  é confirmação da autoridade, não simulação física completa.
+- **Escala:** pensado para salas de amigos (teto padrão 32/sala). Centenas de
+  salas simultâneas funcionam num processo só, mas sem garantia — se o jogo
+  crescer, o próximo passo é separar salas por processo com um roteador.
+- Plano grátis do Render dorme (ver passo 2): primeiro acesso do dia demora
+  ~30–60s e reseta os mundos.
+
+---
+
+## Arquivos
+
+```
+server.js            o servidor inteiro (HTTP health + WebSocket + mundo)
+package.json         npm start / npm test, Node >= 18, zero dependências
+test/server.test.js  testes automatizados (cliente WS mínimo próprio)
+.env.example         variáveis de ambiente comentadas
+render.yaml          blueprint opcional do Render
+README.md            este arquivo
+```

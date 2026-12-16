@@ -1,11 +1,15 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v16.0.0)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v17.1.0)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
  * Aurora Borealis, eventos oceânicos, redemoinho de Vertigo, Bolsa
- * Fantasma (agenda determinística idêntica à do cliente) e meta coletiva.
+ * Fantasma (agenda determinística idêntica à do cliente), meta coletiva,
+ * a criatura itinerante compartilhada (identidade/posição/direção/
+ * velocidade/estado simulados aqui, reagindo aos jogadores da sala) e a
+ * validação dos mecanismos cooperativos (dois jogadores, dois mecanismos,
+ * ao mesmo tempo — posição conferida na presença validada).
  * Também impõe o filtro de chat/nomes, valida a captura da Serpente Anciã
  * (só na janela da Bolsa), avisa a morte neon e escrow-a as trocas entre
  * jogadores (varas NUNCA são negociáveis — imposto aqui, no servidor).
@@ -19,7 +23,7 @@
  */
 const http = require('http');
 const crypto = require('crypto');
-const VERSION = '16.0.0';
+const VERSION = '17.1.0';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -108,8 +112,8 @@ function originAllowed(origin) {
 }
 if (CFG.whirlpoolFirstSec < 0) CFG.whirlpoolFirstSec = CFG.whirlpoolCooldownSec;
 
-const WORLD_HALF = 5300;
-const COORD_LIMIT = 5500;
+const WORLD_HALF = 8800; // v17.0: mesma escala do cliente (mapa ampliado na v16.1)
+const COORD_LIMIT = 9000;
 const MAX_SPEED = 900;          // px/s (clamp de vx,vy e do deslocamento)
 const WEATHERS = [              // [nome, peso]
   ['Ensolarado', 35], ['Nublado', 25], ['Chuvoso', 15], ['Tempestade', 7],
@@ -124,28 +128,29 @@ const EVENT_DEFS = [            // rotação nesta ordem; durações em segundos
 const EVENT_KINDS = new Set([
   'catch', 'trade-req', 'trade-accept', 'trade-decline', 'trade-offer',
   'trade-confirm', 'trade-cancel', 'goal-sync-req', 'world-sync-req',
+  'coop-mech',
 ]);
 
 // Âncoras reais das regiões do jogo (x, y, raio da ilha). O evento oceânico
 // nasce num anel ao redor de uma âncora sorteada. Sobrescreva com
 // OO_ANCHORS_JSON='[{"id":"porto","name":"Porto Inicial","x":0,"y":0,"radius":260}]'
 const DEFAULT_ANCHORS = [
-  { id: 'porto', name: 'Porto Inicial', x: 0, y: 0, radius: 260 },
-  { id: 'palmeiras', name: 'Ilha das Palmeiras', x: 1390, y: -750, radius: 280 },
-  { id: 'recife', name: 'Recife Colorido', x: 1220, y: 1220, radius: 240 },
-  { id: 'naufragios', name: 'Baía dos Naufrágios', x: -1330, y: 1100, radius: 270 },
-  { id: 'vulcanica', name: 'Ilha Vulcânica', x: 2580, y: 1290, radius: 300 },
-  { id: 'glacial', name: 'Arquipélago Glacial', x: -2520, y: -1430, radius: 310 },
-  { id: 'submersa', name: 'Floresta Submersa', x: -1290, y: -1330, radius: 250 },
-  { id: 'cristalina', name: 'Caverna Cristalina', x: 1900, y: -2240, radius: 265 },
-  { id: 'tempestades', name: 'Mar das Tempestades', x: -2690, y: 1430, radius: 285 },
-  { id: 'abismo', name: 'Abismo Oceânico', x: 270, y: 2690, radius: 290 },
-  { id: 'fantasma', name: 'Ilha Fantasma', x: -480, y: -2690, radius: 260 },
-  { id: 'santuario', name: 'Santuário do Leviatã', x: 2960, y: -820, radius: 320 },
-  { id: 'atlantida', name: 'Cidade Submersa de Atlântida', x: -3820, y: -3140, radius: 340 },
-  { id: 'celestial', name: 'Arquipélago Celestial', x: 4000, y: -3660, radius: 330 },
-  { id: 'fenda_vulc', name: 'Fenda Vulcânica', x: 4110, y: 3320, radius: 335 },
-  { id: 'cemiterio', name: 'Cemitério dos Navios', x: -3940, y: 3370, radius: 345 },
+  { id: 'porto', name: 'Porto Inicial', x: 0, y: 0, radius: 405 },
+  { id: 'palmeiras', name: 'Ilha das Palmeiras', x: 2360, y: -1280, radius: 435 },
+  { id: 'recife', name: 'Recife Colorido', x: 2070, y: 2070, radius: 370 },
+  { id: 'naufragios', name: 'Baía dos Naufrágios', x: -2260, y: 1870, radius: 420 },
+  { id: 'vulcanica', name: 'Ilha Vulcânica', x: 4390, y: 2190, radius: 465 },
+  { id: 'glacial', name: 'Arquipélago Glacial', x: -4280, y: -2430, radius: 480 },
+  { id: 'submersa', name: 'Floresta Submersa', x: -2190, y: -2260, radius: 390 },
+  { id: 'cristalina', name: 'Caverna Cristalina', x: 3230, y: -3810, radius: 410 },
+  { id: 'tempestades', name: 'Mar das Tempestades', x: -4570, y: 2430, radius: 440 },
+  { id: 'abismo', name: 'Abismo Oceânico', x: 460, y: 4570, radius: 450 },
+  { id: 'fantasma', name: 'Ilha Fantasma', x: -820, y: -4570, radius: 405 },
+  { id: 'santuario', name: 'Santuário do Leviatã', x: 5030, y: -1390, radius: 495 },
+  { id: 'atlantida', name: 'Cidade Submersa de Atlântida', x: -6490, y: -5340, radius: 525 },
+  { id: 'celestial', name: 'Arquipélago Celestial', x: 6800, y: -6220, radius: 510 },
+  { id: 'fenda_vulc', name: 'Fenda Vulcânica', x: 6990, y: 5640, radius: 520 },
+  { id: 'cemiterio', name: 'Cemitério dos Navios', x: -6700, y: 5730, radius: 535 },
 ];
 function loadAnchors() {
   if (!process.env.OO_ANCHORS_JSON) return DEFAULT_ANCHORS;
@@ -160,6 +165,130 @@ function loadAnchors() {
   return DEFAULT_ANCHORS;
 }
 const ANCHORS = loadAnchors();
+
+// ------------------------------------------------- criatura itinerante
+// v17.1: UMA criatura compartilhada por sala, simulada pelo servidor
+// (identidade, posição, direção, velocidade, estado, comportamento,
+// aparecimento e desaparecimento). Ciclo de 150s alinhado ao epoch —
+// o mesmo relógio do cliente solo/broker, então a espécie do ciclo é a
+// mesma em todos os modos; conectado, a POSIÇÃO é a daqui (autoridade),
+// reagindo ao jogador mais perto da sala. Todos veem a mesma criatura,
+// no mesmo lugar e estado; reconexão recebe o snapshot atual no welcome.
+const CREATURE_DEFS = [
+  { id: 'cri_tartaruga_ancia', behavior: 'atravessa', homes: ['porto', 'palmeiras', 'submersa'] },
+  { id: 'cri_cardume_prata', behavior: 'circula_estrutura', homes: ['recife', 'naufragios', 'santuario'] },
+  { id: 'cri_raia_lua', behavior: 'investiga', homes: ['fantasma', 'abismo', 'celestial'], nightOnly: true },
+  { id: 'cri_tubarao_timido', behavior: 'esconde', homes: ['tempestades', 'naufragios', 'abismo'] },
+  { id: 'cri_guardiao_recife', behavior: 'guarda', homes: ['recife', 'santuario', 'atlantida'] },
+  { id: 'cri_lula_aurora', behavior: 'acompanha', homes: ['cristalina', 'fantasma', 'celestial'] },
+];
+const CREATURE_CYCLE_MS = 150000;
+function creatureScheduleAt(nowMs) {
+  const cycle = Math.floor(nowMs / CREATURE_CYCLE_MS);
+  const def = CREATURE_DEFS[cycle % CREATURE_DEFS.length];
+  const homeId = def.homes[cycle % def.homes.length];
+  const anchor = ANCHORS.find(a => a.id === homeId) || ANCHORS[0];
+  const ang = ((cycle * 137) % 628) / 100;
+  const dist = anchor.radius + 420;
+  return { def, cycle, anchor,
+    homeX: Math.round(anchor.x + Math.cos(ang) * dist),
+    homeY: Math.round(anchor.y + Math.sin(ang) * dist),
+    spawnAt: cycle * CREATURE_CYCLE_MS, despawnAt: (cycle + 1) * CREATURE_CYCLE_MS };
+}
+function tickCreature(room, t, dtSec) {
+  const sch = creatureScheduleAt(t);
+  const nightOk = !sch.def.nightOnly || isNightTod(room.tod) || room.aurora;
+  if (!nightOk) { room.creature = null; return; }
+  if (!room.creature || room.creature.cycle !== sch.cycle) {
+    room.creature = { id: sch.def.id, behavior: sch.def.behavior, cycle: sch.cycle,
+      x: sch.homeX, y: sch.homeY, vx: 0, vy: 0, state: 'nada',
+      homeX: sch.homeX, homeY: sch.homeY,
+      spawnAt: sch.spawnAt, despawnAt: sch.despawnAt, accompanyPid: null, accompanyUntil: 0 };
+    if (room.players.size > 0) room.broadcastWorld();
+  }
+  const c = room.creature;
+  // jogador mais perto (presença validada, fora de Vertigo)
+  let near = null, nd = Infinity;
+  for (const pl of room.players.values()) {
+    if (!pl.hasState || pl.vertigo === 1 || pl.stale) continue;
+    const d = Math.hypot(pl.x - c.x, pl.y - c.y);
+    if (d < nd) { nd = d; near = pl; }
+  }
+  const px = near ? near.x : c.homeX, py = near ? near.y : c.homeY;
+  const dx = px - c.x, dy = py - c.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const ux = dx / dist, uy = dy / dist;
+  const boatSpeed = near && near.inBoat ? Math.abs(near.boatSpeed || 0) : 0;
+  let tx = 0, ty = 0;
+  const b = c.behavior;
+  if (b === 'atravessa') {
+    if (near && dist < 260 && boatSpeed < 60) { c.state = 'observa'; tx = ux * 6; ty = uy * 6; }
+    else { c.state = 'atravessa'; const a = c.cycle * 2.399; tx = Math.cos(a) * 26; ty = Math.sin(a) * 26; }
+  } else if (b === 'circula_estrutura') {
+    c.state = 'circula';
+    const hx = c.homeX - c.x, hy = c.homeY - c.y, hd = Math.hypot(hx, hy) || 1;
+    tx = (-hy / hd) * 58 + hx * 0.22; ty = (hx / hd) * 58 + hy * 0.22;
+  } else if (b === 'investiga') {
+    if (near && dist > 170) { c.state = 'aproxima'; tx = ux * 46; ty = uy * 46; }
+    else if (near) { c.state = 'observa'; tx = -uy * 14; ty = ux * 14; }
+    else { c.state = 'nada'; tx = Math.cos(t / 4000) * 18; ty = Math.sin(t / 4000) * 18; }
+  } else if (b === 'esconde') {
+    if (near && dist < 380) { c.state = 'escondido'; tx = -ux * 105; ty = -uy * 105; }
+    else { c.state = 'nada'; tx = Math.cos(t / 5000) * 20; ty = Math.sin(t / 5000) * 20; }
+  } else if (b === 'guarda') {
+    const hx = c.homeX - c.x, hy = c.homeY - c.y, hd = Math.hypot(hx, hy) || 1;
+    if (near && dist < 220) { c.state = 'encara'; tx = ux * 26 + hx * 0.1; ty = uy * 26 + hy * 0.1; }
+    else { c.state = 'patrulha'; tx = (-hy / hd) * 40 + hx * 0.18; ty = (hx / hd) * 40 + hy * 0.18; }
+  } else if (b === 'acompanha') {
+    if (near && dist < 230 && !c.accompanyPid) { c.accompanyPid = near.pid; c.accompanyUntil = t + 90000; }
+    const target = (c.accompanyPid && t < c.accompanyUntil)
+      ? [...room.players.values()].find(pl => pl.pid === c.accompanyPid && pl.hasState) : null;
+    if (target) {
+      c.state = 'acompanha';
+      tx = (target.x - 90 - c.x) * 0.9; ty = (target.y + 60 - c.y) * 0.9;
+      const sp = Math.hypot(tx, ty);
+      if (sp > 150) { tx = tx / sp * 150; ty = ty / sp * 150; }
+    } else if (near && dist > 200) { c.state = 'aproxima'; tx = ux * 52; ty = uy * 52; }
+    else if (near) { c.state = 'danca'; tx = -uy * 44 + ux * (dist - 180) * 0.3; ty = ux * 44 + uy * (dist - 180) * 0.3; }
+    else { c.state = 'nada'; tx = Math.cos(t / 4500) * 20; ty = Math.sin(t / 4500) * 20; }
+    if (t >= c.accompanyUntil) c.accompanyPid = null;
+  }
+  const k = Math.min(1, dtSec * 1.4);
+  c.vx += (tx - c.vx) * k; c.vy += (ty - c.vy) * k;
+  c.x = clamp(c.x + c.vx * dtSec, -WORLD_HALF + 90, WORLD_HALF - 90);
+  c.y = clamp(c.y + c.vy * dtSec, -WORLD_HALF + 90, WORLD_HALF - 90);
+}
+function creatureSnapshot(room) {
+  const c = room.creature;
+  if (!c) return null;
+  return { id: c.id, cycle: c.cycle, behavior: c.behavior, state: c.state,
+    x: Math.round(c.x), y: Math.round(c.y),
+    vx: Math.round(c.vx), vy: Math.round(c.vy),
+    dir: Math.round(Math.atan2(c.vy, c.vx) * 1000) / 1000,
+    speed: Math.round(Math.hypot(c.vx, c.vy)),
+    spawnAt: c.spawnAt, despawnAt: c.despawnAt };
+}
+
+// ------------------------------------------- mecanismos cooperativos
+// Locais cooperativos do cliente (REBIRTH_DISCOVERIES coop:true): posição
+// determinística a partir da âncora da região — réplica exata da fórmula
+// do cliente (_discoveryPos + _sitePoints). O servidor valida a posição
+// REAL (presença) de cada jogador junto ao mecanismo; recompensa só com
+// os dois mecanismos ativados por dois jogadores distintos em até 20s.
+const COOP_SITES = [
+  { id: 'disc_santuario', region: 'santuario', angle: -1.2 },
+  { id: 'disc_atlantida', region: 'atlantida', angle: 0.2 },
+  { id: 'disc_cemiterio', region: 'cemiterio', angle: -0.95 },
+];
+function coopMechPos(site, mech) {
+  const anchor = ANCHORS.find(a => a.id === site.region);
+  if (!anchor) return null;
+  const dist = anchor.radius + 300;
+  const cx = anchor.x + Math.cos(site.angle) * dist;
+  const cy = anchor.y + Math.sin(site.angle) * dist;
+  const a = site.angle + 0.6 + mech * (Math.PI * 2 / 3);
+  return { x: cx + Math.cos(a) * 95, y: cy + Math.sin(a) * 95, cx, cy };
+}
 
 // ------------------------------------------------------- Bolsa Fantasma
 // Réplica EXATA da agenda determinística do cliente (ghostBagScheduleAt em
@@ -593,6 +722,10 @@ class Room {
     this.ghostBagKey = gb0.cycle + ':' + (gb0.active ? 1 : 0);
     this.nextWorldBroadcastAt = now() + CFG.worldBroadcastSec * 1000;
     this.lastTickAt = now();
+    this.creature = null;              // criatura itinerante autoritativa (v17.1)
+    this.coopMechs = new Map();        // siteId -> Map(mech -> {pid, at})
+    this.coopUnlocks = new Map();      // siteId -> último unlockId (anti-duplicado)
+    tickCreature(this, now(), 0);      // criatura já existe p/ o welcome
   }
   goalPartsSorted() {
     return [...this.goal.parts.values()]
@@ -637,6 +770,7 @@ class Room {
       // Bolsa Fantasma (autoridade): mesma agenda determinística do cliente;
       // presente no welcome e em todo world, ativa ou não.
       ghostBag: ghostBagScheduleAt(now()),
+      creature: creatureSnapshot(this), // v17.1: criatura compartilhada autoritativa
       goal: this.goalSnapshot(1),
     };
   }
@@ -725,16 +859,16 @@ function startWhirlpool(room, t, near) {
   if (near && Number.isFinite(near.x) && Number.isFinite(near.y)) {
     for (let i = 0; i < 24 && !ok; i++) {
       const ang = (i / 24) * Math.PI * 2;
-      x = Math.round(clamp(near.x + Math.cos(ang) * 260, -4900, 4900));
-      y = Math.round(clamp(near.y + Math.sin(ang) * 260, -4900, 4900));
+      x = Math.round(clamp(near.x + Math.cos(ang) * 260, -(WORLD_HALF - 400), WORLD_HALF - 400));
+      y = Math.round(clamp(near.y + Math.sin(ang) * 260, -(WORLD_HALF - 400), WORLD_HALF - 400));
       ok = ANCHORS.every(a => Math.hypot(x - a.x, y - a.y) > a.radius + 170);
     }
   }
   for (let i = 0; i < 60 && !ok; i++) {
     const ang = Math.random() * Math.PI * 2;
     const dist = rand(800, 4600);
-    x = Math.round(clamp(Math.cos(ang) * dist, -4900, 4900));
-    y = Math.round(clamp(Math.sin(ang) * dist, -4900, 4900));
+    x = Math.round(clamp(Math.cos(ang) * dist, -(WORLD_HALF - 400), WORLD_HALF - 400));
+    y = Math.round(clamp(Math.sin(ang) * dist, -(WORLD_HALF - 400), WORLD_HALF - 400));
     ok = ANCHORS.every(a => Math.hypot(x - a.x, y - a.y) > a.radius + 350);
   }
   room.whirlpool = {
@@ -817,6 +951,7 @@ function tickRoom(room, t) {
       }
     }
   }
+  tickCreature(room, t, dtSec); // v17.1: criatura compartilhada da sala
   tickTrades(room, t);   // timeouts de troca + limpeza de registros velhos
   // grace expirado -> saída de verdade
   for (const p of [...room.players.values()]) {
@@ -1488,6 +1623,39 @@ function handleEvent(conn, msg) {
     conn.send({ t: 'world', rev: room.rev, serverTs: t, ...room.worldSnapshot() });
     return;
   }
+  if (kind === 'coop-mech') {
+    const site = COOP_SITES.find(x => x.id === msg.siteId);
+    const mech = Number(msg.mech);
+    if (!site || (mech !== 0 && mech !== 1)) {
+      return conn.sendError('invalid-event', 'coop-mech: siteId cooperativo e mech 0/1 obrigatórios.');
+    }
+    const pos = coopMechPos(site, mech);
+    if (!pos || !p.hasState || p.vertigo === 1 || p.stale ||
+        Math.hypot(p.x - pos.x, p.y - pos.y) > 280) {
+      return conn.sendError('coop-too-far',
+        'Mecanismo cooperativo: aproxime-se dele de verdade para ativar (posição conferida pelo servidor).');
+    }
+    room.markSeen(dedupeKey);
+    if (!room.coopMechs.has(site.id)) room.coopMechs.set(site.id, new Map());
+    const mechs = room.coopMechs.get(site.id);
+    mechs.set(mech, { pid: p.pid, at: t });
+    const other = mechs.get(1 - mech);
+    if (other && other.pid !== p.pid && t - other.at <= 20000) {
+      mechs.clear();
+      const unlockId = 'coop-' + site.id + '-' + crypto.randomBytes(6).toString('hex');
+      room.coopUnlocks.set(site.id, unlockId);
+      room.broadcast({ t: 'event', kind: 'coop-unlock',
+        eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+        from: 'server', serverTs: t, siteId: site.id, unlockId,
+        players: [other.pid, p.pid] });
+      console.log(`[sala ${room.id}] coop desbloqueado ${site.id} por ${other.pid} + ${p.pid}`);
+    } else {
+      conn.send({ t: 'event', kind: 'coop-mech-ack',
+        eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+        from: 'server', serverTs: t, siteId: site.id, mech, windowMs: 20000 });
+    }
+    return;
+  }
   if (kind === 'catch') {
     const rawCopies = msg.copies !== undefined ? msg.copies : msg.n2;
     const copies = rawCopies === undefined ? 1 : Number(rawCopies);
@@ -1729,4 +1897,5 @@ if (require.main === module) {
 }
 
 module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS,
-                   ghostBagScheduleAt, isFilteredText, sanitizeTradeItems };
+                   ghostBagScheduleAt, isFilteredText, sanitizeTradeItems,
+                   creatureScheduleAt, creatureSnapshot, coopMechPos, COOP_SITES, CREATURE_DEFS };

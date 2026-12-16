@@ -11,5 +11,5 @@
     "start": "node server.js",
     "test": "node test/server.test.js"
   },
-  "version": "16.0.0"
+  "version": "17.1.0"
 }
