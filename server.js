@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.1.0)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.1.1)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,7 +26,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.1.0';
+const VERSION = '18.1.1';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -84,6 +84,14 @@ const CFG = {
   lockStaleSec: envNum('OO_LOCK_STALE_SEC', 30),
   // SOMENTE TESTES (nunca produção): acelera o progresso da sessão de pesca
   catchSessionRateMult: Math.max(1, envNum('OO_CATCH_SESSION_RATE_MULT', 1)),
+  // v18.1.1: janela da agenda de pesca revelada ao cliente (lookahead),
+  // checkpoint de desafio, mínimo p/ line-break pré-determinado e retenção
+  // de tickets terminais p/ catch-status/cancel idempotentes.
+  catchScheduleWindowMs: Math.max(1500, envNum('OO_CATCH_SCHEDULE_WINDOW_MS', 3500)),
+  catchChallengeEveryMs: Math.max(1000, envNum('OO_CATCH_CHALLENGE_EVERY_MS', 2000)),
+  catchChallengeEchoMs: Math.max(1000, envNum('OO_CATCH_CHALLENGE_ECHO_MS', 3000)),
+  lineBreakMinMs: Math.max(0, envNum('OO_LINEBREAK_MIN_MS', 300)),
+  ticketKeepSec: Math.max(60, envNum('OO_TICKET_KEEP_SEC', 600)),
   restoredRoomTtlSec: envNum('OO_RESTORED_ROOM_TTL_SEC', 7 * 86400),
 };
 // OO_STATE_FILE: caminho do snapshot (padrão ./oo-state.json, relativo ao
@@ -1756,6 +1764,18 @@ function onConnClosed(conn) {
   if (p.conn !== conn) return;
   p.conn = null;
   abortTradeOf(room, p.pid, 'disconnect');        // troca cancela na queda
+  // ticket de pesca NÃO cancela na queda: fica retomável (catch-status)
+  // até expirar; o sweeper expira e limpa (sem fantasma travando a conta)
+  if (conn.accountId) {
+    const activeId = activeTicketByAccount.get(conn.accountId);
+    const ticket = activeId ? catchTickets.get(activeId) : null;
+    if (ticket && TICKET_ACTIVE_STATES.has(ticket.state) &&
+        !ticket.disconnectedAt) {
+      ticket.disconnectedAt = now();
+      audit('info', 'catch-ticket-disconnected', conn.accountId, p.pid,
+        ticket.ticketId + ' state=' + ticket.state);
+    }
+  }
   p.stale = true;                                 // grace: continua na lista, sem player-leave
   p.graceUntil = now() + CFG.graceSec * 1000;
   room.broadcast({ t: 'player-state', player: playerSnapshot(p), serverTs: now() });
@@ -2632,7 +2652,10 @@ function handleMessage(conn, msg) {
     case 'auth-register': return handleAuthRegister(conn, msg);
     case 'auth-revoke': return handleAuthRevoke(conn, msg);
     case 'profile-import': return handleProfileImport(conn, msg);
+    case 'profile-revalidate': return handleProfileRevalidate(conn, msg);
     case 'profile-create-native': return handleProfileCreateNative(conn, msg);
+    case 'catch-cancel': return handleCatchCancel(conn, msg);
+    case 'catch-status': return handleCatchStatus(conn, msg);
     case 'catch-progress': return handleCatchProgress(conn, msg);
     case 'profile-sync': return handleProfileSync(conn, msg);
     case 'claim-ack': return handleClaimAck(conn, msg);
@@ -2675,7 +2698,11 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   // v18.1
   'profile-native', 'migration-report', 'catch-session', 'catch-progress',
   'catch-replay', 'trade-authoritative-only', 'external-restore',
-  'single-instance-lock', 'origin-boards'];
+  'single-instance-lock', 'origin-boards',
+  // v18.1.1
+  'migration-classes', 'migration-quarantine', 'profile-revalidate',
+  'catch-ticket-states', 'catch-cancel', 'catch-status',
+  'catch-schedule-window', 'catch-challenge', 'competitive-eligibility'];
 const RARITY_ORDER = ['Lixo', 'Comum', 'Incomum', 'Raro', 'MuitoRaro', 'Epico',
   'Lendario', 'Mitico', 'Exotico', 'Secreto', 'Reliquia'];
 const RARITY_RANK = Object.fromEntries(RARITY_ORDER.map((r, i) => [r, i]));
@@ -2869,8 +2896,18 @@ function defaultProfile() {
       bossesDefeated: 0, treasuresFound: 0, rareFinds: 0, hunts: 0, rareFindsTotal: 0 },
     achievements: [], titles: ['novato'], progressFlags: {}, cooldowns: {},
     importedAt: null, origin: 'native', heldCoins: 0,
-    migration: { status: 'native', fingerprint: null, importedAt: null,
-      report: [], heldCoins: 0 },
+    // v18.1.1 quarentena: excesso de migração NÃO some nem é usável —
+    // heldItems/heldUnlocks só voltam via profile-revalidate proporcional.
+    heldItems: { fish: [], materials: {}, baits: {}, potions: {},
+      auroraTotems: 0, treasureMaps: [] },
+    heldUnlocks: { rods: [], boats: [], companions: [], lanterns: [],
+      regions: [], quests: [], bosses: {}, discoveries: [], mysteries: [],
+      achievements: [], vertigoMapOwned: false, coldSuitOwned: false,
+      craftedUpgrades: {}, openedChests: [] },
+    migration: { status: 'native', class: 'native-verified',
+      competitiveEligible: true, fingerprint: null, importedAt: null,
+      report: [], heldCoins: 0, evidence: null, original: null,
+      revalidations: [] },
     // extras nomeados como no save do cliente:
     equippedBait: 'minhoca', activePotions: { luck: null, xp: null, lure: null },
     playerHp: 100, dailyContracts: { date: '', items: [] }, materialQuests: {},
@@ -2967,6 +3004,183 @@ function profileFingerprint(raw) {
   };
   return sha256(canonical(core));
 }
+
+// ------------------------------------------------------- v18.1.1 classes
+// Três classes de migração (o servidor declara, nunca o cliente):
+//  - native-verified: perfil criado no servidor (profile-create-native);
+//  - migrated-evidence: save importado com evidência coerente p/ o nível
+//    (stats/bestiário/quests/chefes/descobertas sustentam o plausível);
+//  - migrated-unverified: sem evidência, evidência fraca ou incoerente —
+//    nível limitado ao plausível proporcional, caps mais apertados,
+//    excesso em quarentena (heldCoins/heldItems/heldUnlocks, não usável),
+//    fora dos rankings competitivos (quadro separado) até revalidar.
+// Caps derivam da EVIDÊNCIA, não do fingerprint: editar 1 moeda muda o
+// hash mas não muda classe/teto. Near-duplicate forte (uids de peixe /
+// bestiário quase idêntico) também é recusado em outra conta/slot.
+function migrationEvidence(raw) {
+  const r = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : {};
+  const rawStats = (r.stats && typeof r.stats === 'object') ? r.stats : null;
+  let bestiarySum = 0, bestiarySpecies = 0;
+  if (r.bestiary && typeof r.bestiary === 'object') {
+    for (const e of Object.values(r.bestiary)) {
+      if (e && typeof e === 'object' && Number(e.count) > 0) {
+        bestiarySum += Math.floor(Number(e.count)); bestiarySpecies++;
+      }
+    }
+  }
+  const questsDone = (r.quests && typeof r.quests === 'object')
+    ? Object.values(r.quests).filter(q => q && q.done === true).length : 0;
+  const bossKills = (r.defeatedBosses && typeof r.defeatedBosses === 'object')
+    ? Object.values(r.defeatedBosses).reduce((a, v) =>
+        a + (v === true ? 1 : Math.max(0, Math.floor(Number(v) || 0))), 0) : 0;
+  const discoveries = (r.rebirth && Array.isArray(r.rebirth.discoveries))
+    ? r.rebirth.discoveries.length : 0;
+  const achievements = Array.isArray(r.achievements) ? r.achievements.length : 0;
+  const totalCaught = rawStats
+    ? Math.max(0, Math.floor(Number(rawStats.totalCaught) || 0)) : null;
+  // totalCaught que o bestiário não sustenta é clampado antes de virar evidência
+  let coherentTotal = totalCaught;
+  if (coherentTotal !== null && bestiarySpecies > 0 &&
+      bestiarySum < coherentTotal * 0.5) {
+    coherentTotal = Math.min(coherentTotal, Math.floor(bestiarySum * 1.5) + 50);
+  }
+  const evidence = Math.max(coherentTotal || 0, bestiarySum) +
+    questsDone * 40 + bossKills * 120 + discoveries * 25 +
+    Math.min(achievements, 20) * 10;
+  const plausibleLevel = Math.min(100,
+    Math.floor(1 + 2 * Math.sqrt(evidence)) + 5);
+  const sources = [];
+  if (totalCaught > 0) sources.push('stats');
+  if (bestiarySum > 0) sources.push('bestiary');
+  if (questsDone > 0) sources.push('quests');
+  if (bossKills > 0) sources.push('bosses');
+  if (discoveries > 0) sources.push('discoveries');
+  if (achievements >= 3) sources.push('achievements');
+  const issues = [];
+  let severe = false;
+  if (!sources.length) issues.push('sem-evidencia');
+  if (totalCaught > 100 && bestiarySpecies > 0 &&
+      (bestiarySum < totalCaught * 0.25 || bestiarySum > totalCaught * 2 + 100)) {
+    issues.push('stats-bestiario-incoerente'); severe = true;
+  }
+  if (totalCaught !== null && totalCaught > 0 &&
+      bestiarySpecies > totalCaught + 5) {
+    issues.push('especies-acima-do-total'); severe = true;
+  }
+  if (rawStats && totalCaught !== null &&
+      (Number(rawStats.perfectCatches) > totalCaught ||
+       Number(rawStats.vertigoCaught) > totalCaught)) {
+    issues.push('stats-internamente-incoerentes'); severe = true;
+  }
+  if (rawStats && Number(rawStats.bossesDefeated) > bossKills + 5 &&
+      Number(rawStats.bossesDefeated) > bossKills * 2 + 5) {
+    issues.push('chefes-stats-incoerentes');
+  }
+  const rawLevel = clampInt(r.level, 1, 100, 1);
+  if (rawLevel < 100 && Number(r.xp) > xpNeeded(rawLevel) * 4) {
+    issues.push('xp-incoerente-com-nivel');
+  }
+  if (questsDone > 0 && !totalCaught && bestiarySum === 0) {
+    issues.push('quests-sem-capturas');
+  }
+  return { totalCaught, coherentTotal, bestiarySum, bestiarySpecies,
+    questsDone, bossKills, discoveries, achievements, evidence,
+    plausibleLevel, sources, issues, severe,
+    hasStats: !!rawStats };
+}
+function classifyMigration(ev, claimedLevel) {
+  const reasons = [...ev.issues];
+  const strong = ev.sources.includes('stats') || ev.sources.includes('bestiary');
+  if (!ev.sources.length || ev.evidence < 20) reasons.push('evidencia-insuficiente');
+  else if (ev.severe) reasons.push('incoerencia-grave');
+  else if (claimedLevel > 15 && !strong) reasons.push('sem-fonte-forte');
+  else if (claimedLevel > ev.plausibleLevel + 10 &&
+           claimedLevel > ev.plausibleLevel * 1.25 + 5) {
+    reasons.push('nivel-muito-acima-da-evidencia');
+  }
+  const unverified = reasons.some(x =>
+    ['sem-evidencia', 'evidencia-insuficiente', 'incoerencia-grave',
+     'sem-fonte-forte', 'nivel-muito-acima-da-evidencia'].includes(x));
+  return { class: unverified ? 'migrated-unverified' : 'migrated-evidence',
+    competitiveEligible: !unverified, reasons };
+}
+function migrationOriginalSummary(raw, ev) {
+  const r = (raw && typeof raw === 'object') ? raw : {};
+  const list = v => (Array.isArray(v) ? v.filter(x => typeof x === 'string').slice(0, 80) : []);
+  return {
+    level: clampInt(r.level, 1, 100, 1),
+    xp: clamp(Number(r.xp) || 0, 0, 1e12),
+    coins: clampInt(r.coins, 0, 1e12, 0),
+    totalCaught: ev.totalCaught, bestiarySum: ev.bestiarySum,
+    bestiarySpecies: ev.bestiarySpecies, questsDone: ev.questsDone,
+    bossKills: ev.bossKills,
+    fishCount: Array.isArray(r.fishBag) ? r.fishBag.length : 0,
+    ownedRods: list(r.ownedRods), ownedBoats: list(r.ownedBoats),
+    companions: list(r.companions && r.companions.owned),
+    vertigoLanterns: list(r.vertigoLanterns),
+    unlockedRegions: list(r.unlockedRegions),
+    achievements: list(r.achievements),
+  };
+}
+function migrationIdentityOfRaw(raw) {
+  const r = (raw && typeof raw === 'object') ? raw : {};
+  const ev = migrationEvidence(r);
+  return {
+    fishUids: new Set((Array.isArray(r.fishBag) ? r.fishBag : [])
+      .map(f => f && f.uid).filter(u => typeof u === 'string')),
+    species: new Set(r.bestiary && typeof r.bestiary === 'object'
+      ? Object.entries(r.bestiary).filter(([, e]) => e && Number(e.count) > 0)
+          .map(([id]) => id) : []),
+    level: clampInt(r.level, 1, 100, 1), totalCaught: ev.totalCaught || 0,
+    bestiarySum: ev.bestiarySum,
+  };
+}
+function migrationIdentityOfProfile(profile) {
+  const held = profile.heldItems || {};
+  const unlocks = profile.heldUnlocks || {};
+  return {
+    fishUids: new Set([...(profile.fishBag || []), ...(held.fish || [])]
+      .map(f => f && f.uid).filter(u => typeof u === 'string')),
+    species: new Set(Object.entries(profile.bestiary || {})
+      .filter(([, e]) => e && Number(e.count) > 0).map(([id]) => id)),
+    level: (profile.migration && profile.migration.original &&
+      profile.migration.original.level) || profile.level,
+    totalCaught: (profile.stats && profile.stats.totalCaught) || 0,
+    bestiarySum: Object.values(profile.bestiary || {})
+      .reduce((a, e) => a + (Number(e && e.count) || 0), 0),
+    rods: new Set([...(profile.ownedRods || []), ...(unlocks.rods || [])]),
+  };
+}
+// Mesmo save editado de leve (fingerprint muda) em outra conta/slot:
+// só recusa com identidade forte — uids de peixe são únicos por save;
+// bestiário grande quase idêntico + nível/total próximos também.
+function nearDuplicateMigration(raw, excludeOwner) {
+  const id = migrationIdentityOfRaw(raw);
+  for (const acc of accounts.values()) {
+    for (const [slotId, profile] of Object.entries(acc.slots || {})) {
+      if (!profile || profile.origin !== 'migrated') continue;
+      if (excludeOwner === acc.id + ':' + slotId) continue;
+      const other = migrationIdentityOfProfile(profile);
+      const fishOverlap = [...id.fishUids].filter(u => other.fishUids.has(u)).length;
+      const fishMin = Math.min(id.fishUids.size, other.fishUids.size);
+      if (fishOverlap >= 3 && fishMin > 0 && fishOverlap >= fishMin * 0.8) {
+        return { owner: acc.id + ':' + slotId, reason: 'fish-uids' };
+      }
+      const spUnion = new Set([...id.species, ...other.species]).size;
+      const spOverlap = [...id.species].filter(x => other.species.has(x)).length;
+      const jaccard = spUnion ? spOverlap / spUnion : 0;
+      const totalClose = Math.abs(id.totalCaught - other.totalCaught) <=
+        Math.max(10, other.totalCaught * 0.05);
+      if (id.species.size >= 15 && other.species.size >= 15 &&
+          jaccard >= 0.9 && id.level === other.level && totalClose &&
+          Math.abs(id.bestiarySum - other.bestiarySum) <=
+            Math.max(10, other.bestiarySum * 0.05)) {
+        return { owner: acc.id + ':' + slotId, reason: 'bestiary' };
+      }
+    }
+  }
+  return null;
+}
 // Saneia um perfil importado contra os catálogos. Retorna {profile, report}
 // (v18.1): report = [{field, action, detail}] de tudo que foi clampado/
 // removido/retido/sinalizado — o save LOCAL do cliente nunca é tocado.
@@ -2981,33 +3195,29 @@ function sanitizeProfile(raw, opts) {
   const p = defaultProfile();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     rep('profile', 'flagged', 'perfil vazio/inválido: perfil inicial gerado');
+    if (!restore) {
+      const ev0 = migrationEvidence({});
+      p.origin = 'migrated';
+      p.migration = { status: 'migrated', class: 'migrated-unverified',
+        competitiveEligible: false, fingerprint: null, importedAt: null,
+        report, heldCoins: 0, evidence: ev0,
+        original: migrationOriginalSummary({}, ev0), revalidations: [] };
+    }
     return { profile: p, report };
   }
-  // --- evidência de progresso (p/ plausibilidade de nível)
+  // --- evidência de progresso + classe de migração (v18.1.1)
+  const ev = migrationEvidence(raw);
   const rawStats = (raw.stats && typeof raw.stats === 'object') ? raw.stats : null;
-  let bestiarySum = 0, bestiarySpecies = 0;
-  if (raw.bestiary && typeof raw.bestiary === 'object') {
-    for (const e of Object.values(raw.bestiary)) {
-      if (e && typeof e === 'object' && Number(e.count) > 0) {
-        bestiarySum += Math.floor(Number(e.count)); bestiarySpecies++;
-      }
-    }
-  }
-  const questsDoneRaw = (raw.quests && typeof raw.quests === 'object')
-    ? Object.values(raw.quests).filter(q => q && q.done === true).length : 0;
-  const bossKillsRaw = (raw.defeatedBosses && typeof raw.defeatedBosses === 'object')
-    ? Object.values(raw.defeatedBosses).reduce((a, v) =>
-        a + (v === true ? 1 : Math.max(0, Math.floor(Number(v) || 0))), 0) : 0;
-  const discoveriesRaw = (raw.rebirth && Array.isArray(raw.rebirth.discoveries))
-    ? raw.rebirth.discoveries.length : 0;
-  let totalCaughtRaw = rawStats ? Math.max(0, Math.floor(Number(rawStats.totalCaught) || 0)) : null;
-  // bestiário << totalCaught declarado: o declarado não se sustenta
-  if (!restore && totalCaughtRaw !== null && bestiarySpecies > 0 &&
-      bestiarySum < totalCaughtRaw * 0.5) {
-    const clamped = Math.floor(bestiarySum * 1.5) + 50;
+  const bestiarySum = ev.bestiarySum, bestiarySpecies = ev.bestiarySpecies;
+  const questsDoneRaw = ev.questsDone;
+  const totalCaughtRaw = ev.coherentTotal;
+  if (!restore && ev.totalCaught !== null && totalCaughtRaw !== null &&
+      totalCaughtRaw < ev.totalCaught) {
     rep('stats.totalCaught', 'clamped',
-      `totalCaught ${totalCaughtRaw} incompatível com bestiário (${bestiarySum}); teto ${clamped}`);
-    totalCaughtRaw = Math.min(totalCaughtRaw, clamped);
+      `totalCaught ${ev.totalCaught} incompatível com bestiário (${bestiarySum}); teto ${totalCaughtRaw}`);
+  }
+  for (const issue of ev.issues) {
+    rep('migration.evidence', 'flagged', 'coerência: ' + issue);
   }
   // --- nível / XP
   const rawLevel = clampInt(raw.level, 1, 100, 1);
@@ -3021,23 +3231,30 @@ function sanitizeProfile(raw, opts) {
     rep('level', 'adjusted', `XP acumulado sobe nível ${rawLevel} -> ${p.level} (consistência XP/nível)`);
   }
   if (p.level >= 100) { p.level = 100; p.xp = 0; }
+  const claimedLevel = p.level;
+  const classification = classifyMigration(ev, claimedLevel);
+  const migClass = classification.class;
+  const unverified = !restore && migClass === 'migrated-unverified';
   if (!restore) {
-    const evidence = Math.max(totalCaughtRaw || 0, bestiarySum) +
-      questsDoneRaw * 40 + bossKillsRaw * 120 + discoveriesRaw * 25;
-    if (!rawStats && bestiarySpecies === 0 && questsDoneRaw === 0) {
-      if (p.level > 10) rep('level', 'flagged',
-        `nível ${p.level} sem stats/bestiário p/ conferir (save antigo?): mantido, sinalizado`);
-    } else {
-      // plausível generoso: nível <= 1 + 2*sqrt(evidência) + 5
-      // (nv100 pede ~2.450 capturas-equivalentes; nv70 ~1.024; nv25 ~90)
-      const plausible = Math.min(100, Math.floor(1 + 2 * Math.sqrt(evidence)) + 5);
-      if (p.level > plausible) {
-        rep('level', 'clamped',
-          `nível ${p.level} implausível p/ evidência ${evidence} (capturas/quests/chefes); teto ${plausible}`);
-        p.level = plausible;
-        p.xp = Math.min(p.xp, Math.max(0, xpNeeded(p.level) - 1));
-      }
+    // plausível generoso: nível <= 1 + 2*sqrt(evidência) + 5
+    // (nv100 pede ~2.450 capturas-equivalentes; nv70 ~1.024; nv25 ~90;
+    // sem evidência nenhuma o teto é 6 — nunca nv100 sem evidência)
+    if (p.level > ev.plausibleLevel) {
+      rep('level', 'clamped',
+        `nível ${p.level} implausível p/ evidência ${ev.evidence} ` +
+        `(fontes: ${ev.sources.join(',') || 'nenhuma'}); teto proporcional ` +
+        `${ev.plausibleLevel}; classe ${migClass}; original preservado ` +
+        'em migration.original (revalidável)');
+      p.level = ev.plausibleLevel;
+      p.xp = Math.min(p.xp, Math.max(0, xpNeeded(p.level) - 1));
     }
+    rep('migration.class', 'classified',
+      `${migClass} (evidência ${ev.evidence}, plausível ${ev.plausibleLevel}, ` +
+      `fontes ${ev.sources.join(',') || 'nenhuma'}` +
+      `${classification.reasons.length ? ', motivos ' + classification.reasons.join(',') : ''}); ` +
+      (classification.competitiveEligible
+        ? 'elegível p/ rankings competitivos'
+        : 'FORA dos rankings competitivos (quadro separado) até revalidar'));
   }
   const L = p.level;
   // --- moedas (excesso -> heldCoins em quarentena)
@@ -3046,11 +3263,11 @@ function sanitizeProfile(raw, opts) {
     p.coins = rawCoins;
     p.heldCoins = clampInt(raw.heldCoins, 0, 1e12, 0);
   } else {
-    const cap = coinsCapForLevel(L);
+    const cap = Math.floor(coinsCapForLevel(L) * (unverified ? 0.5 : 1));
     p.coins = Math.min(rawCoins, cap);
     p.heldCoins = Math.max(0, rawCoins - cap);
     if (p.heldCoins > 0) rep('coins', 'held',
-      `${rawCoins} moedas acima do teto do nível ${L} (${cap}); ${p.heldCoins} retidas em quarentena (heldCoins, não gastáveis)`);
+      `${rawCoins} moedas acima do teto do nível ${L} (${cap}${unverified ? ', classe não verificada: metade' : ''}); ${p.heldCoins} retidas em quarentena (heldCoins, não gastáveis)`);
   }
   // --- peixes
   const seenUids = new Set();
@@ -3066,7 +3283,8 @@ function sanitizeProfile(raw, opts) {
     }
   }
   if (!restore) {
-    const bagCap = 300, valueCap = coinsCapForLevel(L);
+    const bagCap = unverified ? 100 : 300;
+    const valueCap = Math.floor(coinsCapForLevel(L) * (unverified ? 0.5 : 1));
     if (p.fishBag.length > bagCap ||
         p.fishBag.reduce((a, f) => a + f.value, 0) > valueCap) {
       const keepScore = f => (f.fav ? 1e15 : 0) +
@@ -3078,30 +3296,41 @@ function sanitizeProfile(raw, opts) {
         if (!f.fav && total + f.value > valueCap && kept.size > 0) continue;
         kept.add(f.uid); total += f.value;
       }
-      const removed = p.fishBag.length - kept.size;
+      const heldFish = p.fishBag.filter(f => !kept.has(f.uid));
       p.fishBag = p.fishBag.filter(f => kept.has(f.uid));
       p.aquarium = p.aquarium.filter(u => kept.has(u));
-      if (removed > 0) rep('fishBag', 'trimmed',
-        `${removed} peixe(s) removidos (teto ${bagCap} peixes / valor total ${valueCap} no nível ${L}; favoritos/aquário/maior valor preservados)`);
+      if (heldFish.length > 0) {
+        p.heldItems.fish = heldFish.slice(0, 600);
+        rep('fishBag', 'held',
+          `${heldFish.length} peixe(s) em quarentena heldItems.fish (teto ${bagCap} peixes / valor total ${valueCap} no nível ${L}; favoritos/aquário/maior valor preservados; não vendáveis até revalidar)`);
+      }
     }
   }
   // --- pilhas
-  const stackCap = restore ? 9999 : 999;
-  const checkStack = (field, obj) => {
+  const stackCap = restore ? 9999 : (unverified ? 99 : 999);
+  const checkStack = (field, obj, knownIds) => {
     if (restore || !obj || typeof obj !== 'object') return;
-    const over = Object.entries(obj).filter(([, v]) => Number(v) > stackCap);
-    if (over.length) rep(field, 'clamped',
-      `pilhas acima de ${stackCap}: ${over.map(([k, v]) => k + '=' + v).join(', ')}`);
+    const over = Object.entries(obj)
+      .filter(([k, v]) => knownIds.includes(k) && Number(v) > stackCap);
+    for (const [k, v] of over) {
+      p.heldItems[field][k] = Math.min(99999, Math.floor(Number(v)) - stackCap);
+    }
+    if (over.length) rep(field, 'held',
+      `excesso acima de ${stackCap} em quarentena heldItems.${field} (não usável): ${over.map(([k, v]) => k + '=' + v).join(', ')}`);
   };
-  checkStack('materials', raw.materials); checkStack('baits', raw.baits);
-  checkStack('potions', raw.potions);
+  checkStack('materials', raw.materials, CAT.materials);
+  checkStack('baits', raw.baits, Object.keys(CAT.baits));
+  checkStack('potions', raw.potions, Object.keys(CAT.potions));
   p.materials = sanitizeStack(raw.materials, CAT.materials, stackCap);
   p.baits = sanitizeStack(raw.baits, Object.keys(CAT.baits), stackCap);
   p.potions = sanitizeStack(raw.potions, Object.keys(CAT.potions), stackCap);
-  const totemCap = restore ? 999 : 50;
+  const totemCap = restore ? 999 : (unverified ? 5 : 50);
   p.auroraTotems = clampInt(raw.auroraTotems, 0, totemCap, 0);
   if (!restore && Number(raw.auroraTotems) > totemCap) {
-    rep('auroraTotems', 'clamped', `${raw.auroraTotems} -> ${totemCap}`);
+    p.heldItems.auroraTotems = Math.min(99999,
+      Math.floor(Number(raw.auroraTotems)) - totemCap);
+    rep('auroraTotems', 'held',
+      `${raw.auroraTotems} -> ${totemCap} ativos, ${p.heldItems.auroraTotems} em quarentena`);
   }
   let maps = (Array.isArray(raw.treasureMaps) ? raw.treasureMaps : []).slice(0, 60)
     .filter(m => m && typeof m === 'object')
@@ -3110,24 +3339,29 @@ function sanitizeProfile(raw, opts) {
       x: clamp(Number(m.x) || 0, -8500, 8500), y: clamp(Number(m.y) || 0, -8500, 8500),
       regionId: CAT.regions[m.regionId] ? m.regionId : 'porto',
       tier: clampInt(m.tier, 1, 5, 1), seed: Math.floor(Number(m.seed) || 0) }));
-  const mapCap = restore ? 60 : 20;
-  if (maps.length > mapCap) {
-    rep('treasureMaps', 'trimmed', `${maps.length} -> ${mapCap} mapas (maiores tiers preservados)`);
-    maps = maps.map((m, i) => [m, i]).sort((a, b) => b[0].tier - a[0].tier || a[1] - b[1])
-      .slice(0, mapCap).sort((a, b) => a[1] - b[1]).map(x => x[0]);
+  const mapCap = restore ? 60 : (unverified ? 5 : 20);
+  if (!restore && maps.length > mapCap) {
+    const rankedMaps = maps.map((m, i) => [m, i])
+      .sort((a, b) => b[0].tier - a[0].tier || a[1] - b[1]);
+    p.heldItems.treasureMaps = rankedMaps.slice(mapCap).map(x => x[0]);
+    maps = rankedMaps.slice(0, mapCap).sort((a, b) => a[1] - b[1]).map(x => x[0]);
+    rep('treasureMaps', 'held',
+      `${maps.length + p.heldItems.treasureMaps.length} -> ${mapCap} mapas ativos (maiores tiers), ${p.heldItems.treasureMaps.length} em quarentena`);
   }
   p.treasureMaps = maps;
   p.vertigoMapOwned = raw.vertigoMapOwned === true;
   if (!restore && p.vertigoMapOwned && L < 40) {
     p.vertigoMapOwned = false;
-    rep('vertigoMapOwned', 'removed', `mapa de Vertigo (250.000) implausível no nível ${L} (<40)`);
+    p.heldUnlocks.vertigoMapOwned = true;
+    rep('vertigoMapOwned', 'held', `mapa de Vertigo (250.000) implausível no nível ${L} (<40): quarentena heldUnlocks`);
   }
   // --- varas (req de nível do catálogo)
   const ownedRods = new Set(['improvisada']);
   for (const id of (Array.isArray(raw.ownedRods) ? raw.ownedRods : [])) {
     if (!CAT.rods[id]) continue;
     if (!restore && CAT.rods[id].req > L) {
-      rep('ownedRods', 'removed', `vara ${id} exige nível ${CAT.rods[id].req} > ${L}`);
+      if (!p.heldUnlocks.rods.includes(id)) p.heldUnlocks.rods.push(id);
+      rep('ownedRods', 'held', `vara ${id} exige nível ${CAT.rods[id].req} > ${L}: quarentena heldUnlocks.rods (não equipável)`);
       continue;
     }
     ownedRods.add(id);
@@ -3154,8 +3388,9 @@ function sanitizeProfile(raw, opts) {
   for (const id of (Array.isArray(raw.ownedBoats) ? raw.ownedBoats : [])) {
     if (CAT.boats[id] === undefined) continue;
     if (!restore && boatReqApprox(CAT.boats[id]) > L) {
-      rep('ownedBoats', 'removed',
-        `barco ${id} (${CAT.boats[id]} moedas) implausível no nível ${L}`);
+      if (!p.heldUnlocks.boats.includes(id)) p.heldUnlocks.boats.push(id);
+      rep('ownedBoats', 'held',
+        `barco ${id} (${CAT.boats[id]} moedas) implausível no nível ${L}: quarentena heldUnlocks.boats`);
       continue;
     }
     ownedBoats.add(id);
@@ -3174,7 +3409,8 @@ function sanitizeProfile(raw, opts) {
     .filter(id => CAT.lanterns[id]))].filter(id => {
       const req = id === 'lamp_fantasma' ? 70 : 65; // Vertigo exige 65
       if (!restore && L < req) {
-        rep('vertigoLanterns', 'removed', `lamparina ${id} exige nível ~${req} > ${L}`);
+        if (!p.heldUnlocks.lanterns.includes(id)) p.heldUnlocks.lanterns.push(id);
+        rep('vertigoLanterns', 'held', `lamparina ${id} exige nível ~${req} > ${L}: quarentena`);
         return false;
       }
       return true;
@@ -3183,7 +3419,8 @@ function sanitizeProfile(raw, opts) {
   p.coldSuitOwned = raw.coldSuitOwned === true;
   if (!restore && p.coldSuitOwned && L < 35) {
     p.coldSuitOwned = false;
-    rep('coldSuitOwned', 'removed', `Traje de Frio (150.000) implausível no nível ${L} (<35)`);
+    p.heldUnlocks.coldSuitOwned = true;
+    rep('coldSuitOwned', 'held', `Traje de Frio (150.000) implausível no nível ${L} (<35): quarentena`);
   }
   const cu = (raw.craftedUpgrades && typeof raw.craftedUpgrades === 'object')
     ? raw.craftedUpgrades : {};
@@ -3192,7 +3429,8 @@ function sanitizeProfile(raw, opts) {
     p.craftedUpgrades[k] = cu[k] === true;
     if (!restore && p.craftedUpgrades[k] && L < (upgradeReq[k] || 1)) {
       p.craftedUpgrades[k] = false;
-      rep('craftedUpgrades.' + k, 'removed', `exige nível ${upgradeReq[k]} > ${L}`);
+      p.heldUnlocks.craftedUpgrades[k] = true;
+      rep('craftedUpgrades.' + k, 'held', `exige nível ${upgradeReq[k]} > ${L}: quarentena`);
     }
   }
   const suitOwned = { cold: p.coldSuitOwned, thermal: p.craftedUpgrades.thermalSuit,
@@ -3204,8 +3442,9 @@ function sanitizeProfile(raw, opts) {
     : Array.isArray(raw.companions) ? raw.companions : []).filter(id => CAT.companions[id]))]
     .filter(id => {
       if (!restore && CAT.companions[id].req > L) {
-        rep('companions', 'removed',
-          `companheiro ${id} exige nível ${CAT.companions[id].req} > ${L}`);
+        if (!p.heldUnlocks.companions.includes(id)) p.heldUnlocks.companions.push(id);
+        rep('companions', 'held',
+          `companheiro ${id} exige nível ${CAT.companions[id].req} > ${L}: quarentena`);
         return false;
       }
       return true;
@@ -3238,7 +3477,8 @@ function sanitizeProfile(raw, opts) {
   p.unlockedRegions = [...new Set((Array.isArray(raw.unlockedRegions) ? raw.unlockedRegions : [])
     .filter(id => CAT.regions[id]))].filter(id => {
       if (!restore && CAT.regions[id].req > L) {
-        rep('unlockedRegions', 'removed', `região ${id} exige nível ${CAT.regions[id].req} > ${L}`);
+        if (!p.heldUnlocks.regions.includes(id)) p.heldUnlocks.regions.push(id);
+        rep('unlockedRegions', 'held', `região ${id} exige nível ${CAT.regions[id].req} > ${L}: quarentena`);
         return false;
       }
       return true;
@@ -3249,7 +3489,8 @@ function sanitizeProfile(raw, opts) {
     .filter(id => typeof id === 'string' && id.length <= 48))].slice(0, 32)
     .filter(id => {
       if (!restore && CAT.regions[id] && CAT.regions[id].req > L) {
-        rep('openedChests', 'removed', `baú de ${id} exige nível ${CAT.regions[id].req} > ${L}`);
+        if (!p.heldUnlocks.openedChests.includes(id)) p.heldUnlocks.openedChests.push(id);
+        rep('openedChests', 'held', `baú de ${id} exige nível ${CAT.regions[id].req} > ${L}: quarentena`);
         return false;
       }
       return true;
@@ -3265,8 +3506,9 @@ function sanitizeProfile(raw, opts) {
       let done = q.done === true;
       if (!restore && done && L < (questReq[qid] || 1)) {
         done = false; prog = Math.min(prog, CAT.quests[qid].target - 1);
-        rep('quests.' + qid, 'adjusted',
-          `quest concluída implausível no nível ${L} (exige ~${questReq[qid]}); reaberta`);
+        if (!p.heldUnlocks.quests.includes(qid)) p.heldUnlocks.quests.push(qid);
+        rep('quests.' + qid, 'held',
+          `quest concluída implausível no nível ${L} (exige ~${questReq[qid]}); reaberta, conclusão em quarentena`);
       }
       p.quests[qid] = { prog, done };
     }
@@ -3279,8 +3521,9 @@ function sanitizeProfile(raw, opts) {
       const n = v === true ? 1 : clampInt(v, 0, restore ? 100000 : 20 + L * 2, 0);
       if (n <= 0) continue;
       if (!restore && L < CAT.bosses[bid].minLevel) {
-        rep('defeatedBosses.' + bid, 'removed',
-          `chefe exige nível ${CAT.bosses[bid].minLevel} > ${L}`);
+        p.heldUnlocks.bosses[bid] = n;
+        rep('defeatedBosses.' + bid, 'held',
+          `chefe exige nível ${CAT.bosses[bid].minLevel} > ${L}: ${n} vitória(s) em quarentena`);
         continue;
       }
       p.defeatedBosses[bid] = n;
@@ -3293,7 +3536,8 @@ function sanitizeProfile(raw, opts) {
       const req = CAT.regions[CAT.discoveries[id].region]
         ? CAT.regions[CAT.discoveries[id].region].req : 1;
       if (!restore && L < req) {
-        rep('rebirth.discoveries', 'removed', `descoberta ${id} exige nível ~${req} > ${L}`);
+        if (!p.heldUnlocks.discoveries.includes(id)) p.heldUnlocks.discoveries.push(id);
+        rep('rebirth.discoveries', 'held', `descoberta ${id} exige nível ~${req} > ${L}: quarentena`);
         return false;
       }
       return true;
@@ -3301,7 +3545,8 @@ function sanitizeProfile(raw, opts) {
   p.rebirth.mysteriesDone = [...new Set((Array.isArray(rb.mysteriesDone) ? rb.mysteriesDone : [])
     .filter(id => CAT.mysteries[id]))].filter(id => {
       if (!restore && !CAT.mysteries[id].clues.every(c => p.rebirth.discoveries.includes(c))) {
-        rep('rebirth.mysteriesDone', 'removed', `mistério ${id} sem as descobertas-pista`);
+        if (!p.heldUnlocks.mysteries.includes(id)) p.heldUnlocks.mysteries.push(id);
+        rep('rebirth.mysteriesDone', 'held', `mistério ${id} sem as descobertas-pista ativas: quarentena`);
         return false;
       }
       return true;
@@ -3405,7 +3650,10 @@ function sanitizeProfile(raw, opts) {
       if (restore) return true;
       if (id in achCheck) {
         if (!achCheck[id]) {
-          rep('achievements', 'removed', `conquista ${id} incompatível com stats/bestiário`);
+          if (!p.heldUnlocks.achievements.includes(id)) {
+            p.heldUnlocks.achievements.push(id);
+          }
+          rep('achievements', 'held', `conquista ${id} incompatível com stats/bestiário: quarentena`);
           return false;
         }
         return true;
@@ -3427,18 +3675,94 @@ function sanitizeProfile(raw, opts) {
     }
   }
   p.bossCooldownUntil = clamp(Number(raw.bossCooldownUntil) || 0, 0, now() + 15 * 60000);
-  // origem/migração: restore preserva; importação marca depois (handler)
+  // origem/classe/quarentena (v18.1.1): restore preserva o que o servidor
+  // já tinha (progresso ganho aqui nunca é re-clampado; classe antiga sem
+  // campo é derivada da evidência, sem punir nível/itens já autoritativos);
+  // importação NUNCA vira nativa, mesmo se o save declarar origin native.
   if (restore) {
     p.origin = raw.origin === 'native' ? 'native' : 'migrated';
     const mig = (raw.migration && typeof raw.migration === 'object') ? raw.migration : {};
+    const held = (raw.heldItems && typeof raw.heldItems === 'object') ? raw.heldItems : {};
+    p.heldItems = {
+      fish: (Array.isArray(held.fish) ? held.fish : []).slice(0, 600)
+        .map(f => sanitizeFish(f, seenUids)).filter(Boolean),
+      materials: sanitizeStack(held.materials, CAT.materials, 99999),
+      baits: sanitizeStack(held.baits, Object.keys(CAT.baits), 99999),
+      potions: sanitizeStack(held.potions, Object.keys(CAT.potions), 99999),
+      auroraTotems: clampInt(held.auroraTotems, 0, 99999, 0),
+      treasureMaps: (Array.isArray(held.treasureMaps) ? held.treasureMaps : [])
+        .slice(0, 60).filter(m => m && typeof m === 'object')
+        .map((m, i) => ({ uid: typeof m.uid === 'string' ? m.uid.slice(0, 64) : 'held-map-' + i,
+          state: ['sealed', 'active', 'done'].includes(m.state) ? m.state : 'sealed',
+          x: clamp(Number(m.x) || 0, -8500, 8500),
+          y: clamp(Number(m.y) || 0, -8500, 8500),
+          regionId: CAT.regions[m.regionId] ? m.regionId : 'porto',
+          tier: clampInt(m.tier, 1, 5, 1),
+          seed: Math.floor(Number(m.seed) || 0) })),
+    };
+    const hu = (raw.heldUnlocks && typeof raw.heldUnlocks === 'object')
+      ? raw.heldUnlocks : {};
+    const heldList = (v, known) => [...new Set((Array.isArray(v) ? v : [])
+      .filter(id => typeof id === 'string' && known(id)))].slice(0, 80);
+    p.heldUnlocks = {
+      rods: heldList(hu.rods, id => !!CAT.rods[id]),
+      boats: heldList(hu.boats, id => CAT.boats[id] !== undefined),
+      companions: heldList(hu.companions, id => !!CAT.companions[id]),
+      lanterns: heldList(hu.lanterns, id => !!CAT.lanterns[id]),
+      regions: heldList(hu.regions, id => !!CAT.regions[id]),
+      quests: heldList(hu.quests, id => !!CAT.quests[id]),
+      bosses: {}, discoveries: heldList(hu.discoveries, id => !!CAT.discoveries[id]),
+      mysteries: heldList(hu.mysteries, id => !!CAT.mysteries[id]),
+      achievements: heldList(hu.achievements, id => CAT.achievements.includes(id)),
+      vertigoMapOwned: hu.vertigoMapOwned === true,
+      coldSuitOwned: hu.coldSuitOwned === true,
+      craftedUpgrades: {},
+      openedChests: heldList(hu.openedChests, id => id.length <= 48),
+    };
+    if (hu.bosses && typeof hu.bosses === 'object') {
+      for (const bid of Object.keys(CAT.bosses)) {
+        const n = clampInt(hu.bosses[bid], 0, 100000, 0);
+        if (n > 0) p.heldUnlocks.bosses[bid] = n;
+      }
+    }
+    if (hu.craftedUpgrades && typeof hu.craftedUpgrades === 'object') {
+      for (const k of Object.keys(p.craftedUpgrades)) {
+        if (hu.craftedUpgrades[k] === true) p.heldUnlocks.craftedUpgrades[k] = true;
+      }
+    }
+    const validClasses = ['native-verified', 'migrated-evidence',
+      'migrated-unverified'];
+    let restoredClass = validClasses.includes(mig.class) ? mig.class : null;
+    if (p.origin === 'native') restoredClass = 'native-verified';
+    else if (!restoredClass || restoredClass === 'native-verified') {
+      restoredClass = classifyMigration(ev,
+        (mig.original && mig.original.level) || p.level).class;
+    }
     p.migration = {
-      status: p.origin,
+      status: p.origin, class: restoredClass,
+      competitiveEligible: restoredClass !== 'migrated-unverified',
       fingerprint: typeof mig.fingerprint === 'string' ? mig.fingerprint : null,
       importedAt: mig.importedAt || raw.importedAt || null,
       report: Array.isArray(mig.report) ? mig.report.slice(0, 100) : [],
       heldCoins: p.heldCoins,
+      evidence: (mig.evidence && typeof mig.evidence === 'object') ? mig.evidence : ev,
+      original: (mig.original && typeof mig.original === 'object')
+        ? mig.original : migrationOriginalSummary(raw, ev),
+      revalidations: Array.isArray(mig.revalidations)
+        ? mig.revalidations.slice(-20) : [],
     };
     p.importedAt = raw.importedAt || p.migration.importedAt || null;
+  } else {
+    if (raw.origin === 'native') {
+      rep('origin', 'flagged',
+        'save declarou origin native: ignorado (importação é sempre migrada)');
+    }
+    p.origin = 'migrated';
+    p.migration = { status: 'migrated', class: migClass,
+      competitiveEligible: classification.competitiveEligible,
+      fingerprint: null, importedAt: null, report, heldCoins: p.heldCoins,
+      evidence: ev, original: migrationOriginalSummary(raw, ev),
+      revalidations: [] };
   }
   return { profile: p, report };
 }
@@ -3672,11 +3996,21 @@ function handleProfileImport(conn, msg) {
     return fail('migration-reused',
       'Este save já foi migrado para outra conta/slot (anti-clone). O save local não foi alterado.');
   }
+  const nearDup = nearDuplicateMigration(msg.profile, acc.id + ':' + slotId);
+  if (nearDup) {
+    audit('high', 'migration-near-duplicate', acc.id, conn.player.pid,
+      'save quase idêntico já migrado (' + nearDup.reason + ')');
+    return fail('migration-reused',
+      'Este save é quase idêntico a um já migrado para outra conta/slot ' +
+      '(anti-clone, mesmo com fingerprint editado). O save local não foi alterado.');
+  }
   const { profile, report } = sanitizeProfile(msg.profile);
   profile.origin = 'migrated';
   profile.importedAt = now();
-  profile.migration = { status: 'migrated', fingerprint,
-    importedAt: profile.importedAt, report, heldCoins: profile.heldCoins };
+  profile.migration.fingerprint = fingerprint;
+  profile.migration.importedAt = profile.importedAt;
+  profile.migration.report = report;
+  profile.migration.heldCoins = profile.heldCoins;
   profile.rev = 1;
   acc.slots[slotId] = profile;
   fingerprints.set(fingerprint, acc.id + ':' + slotId);
@@ -3689,12 +4023,20 @@ function handleProfileImport(conn, msg) {
   }
   ledgerAppend(acc.id, slotId, opId, 'profile-import',
     { coins: profile.coins }, { level: profile.level, fish: profile.fishBag.length,
-      origin: 'migrated', fingerprint, heldCoins: profile.heldCoins,
+      origin: 'migrated', class: profile.migration.class,
+      competitiveEligible: profile.migration.competitiveEligible,
+      fingerprint, heldCoins: profile.heldCoins,
+      heldFish: profile.heldItems.fish.length,
+      heldUnlocks: profile.heldUnlocks.rods.length +
+        profile.heldUnlocks.boats.length + profile.heldUnlocks.regions.length,
       reportActions: report.length });
-  audit(report.length ? 'warn' : 'info', 'profile-import-migrated', acc.id,
-    conn.player.pid, `slot=${slotId} nivel=${profile.level} held=${profile.heldCoins} ajustes=${report.length}`);
+  audit(profile.migration.class === 'migrated-unverified' ? 'warn' : 'info',
+    'profile-import-' + profile.migration.class, acc.id,
+    conn.player.pid, `slot=${slotId} nivel=${profile.level} classe=${profile.migration.class} held=${profile.heldCoins} heldFish=${profile.heldItems.fish.length} ajustes=${report.length}`);
   const result = { t: 'profile-import-result', opId, ok: true, slotId,
-    origin: 'migrated', migration: profile.migration,
+    origin: 'migrated', class: profile.migration.class,
+    competitiveEligible: profile.migration.competitiveEligible,
+    migration: profile.migration,
     rev: profile.rev, profile: profileView(profile) };
   opStore(acc.id, opId, result);
   saveStateNow('profile-import');
@@ -3724,8 +4066,10 @@ function handleProfileCreateNative(conn, msg) {
   }
   const profile = defaultProfile();
   profile.origin = 'native';
-  profile.migration = { status: 'native', fingerprint: null,
-    importedAt: null, report: [], heldCoins: 0 };
+  profile.migration = { status: 'native', class: 'native-verified',
+    competitiveEligible: true, fingerprint: null,
+    importedAt: null, report: [], heldCoins: 0, evidence: null,
+    original: null, revalidations: [] };
   profile.rev = 1;
   acc.slots[slotId] = profile;
   for (const claim of acc.pendingClaims) {
@@ -3735,13 +4079,262 @@ function handleProfileCreateNative(conn, msg) {
     }
   }
   ledgerAppend(acc.id, slotId, opId, 'profile-create-native', {},
-    { origin: 'native' });
+    { origin: 'native', class: 'native-verified' });
   audit('info', 'profile-create-native', acc.id, conn.player.pid, slotId);
   const result = { t: 'profile-create-native-result', opId, ok: true, slotId,
-    origin: 'native', migration: profile.migration,
+    origin: 'native', class: 'native-verified', competitiveEligible: true,
+    migration: profile.migration,
     rev: profile.rev, profile: profileView(profile) };
   opStore(acc.id, opId, result);
   saveStateNow('profile-create-native');
+  conn.send(result);
+}
+
+// v18.1.1 revalidação: o jogador reenvia um save com evidência (ex.: o
+// save completo depois de importar um antigo sem stats). Só libera o que
+// já estava em quarentena/original, proporcional ao nível plausível da
+// nova evidência — item novo do save reenviado NÃO entra. Idempotente por
+// opId; repetir a mesma evidência sem nada a liberar não duplica nada.
+function handleProfileRevalidate(conn, msg) {
+  const opId = validOpId(msg.opId) ? msg.opId : null;
+  const fail = (code, message) => conn.send({ t: 'profile-revalidate-result',
+    opId, ok: false, error: code, message });
+  if (!opId) return fail('invalid-op', 'profile-revalidate precisa de opId válido.');
+  const acc = getAccount(conn);
+  if (!acc) return fail('not-authenticated',
+    'Revalidação exige conta autenticada.');
+  const replay = opReplay(acc.id, opId);
+  if (replay) {
+    const profile = acc.slots[replay.slotId || conn.slotId];
+    return conn.send({ ...replay, replayed: true,
+      profile: profileView(profile), rev: profile ? profile.rev : 0 });
+  }
+  if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
+  const slotId = validSlotId(msg.slotId) ? msg.slotId : conn.slotId;
+  const profile = acc.slots[slotId];
+  if (!profile) return fail('no-profile',
+    'Sem perfil neste slot: importe (profile-import) antes de revalidar.');
+  if (!msg.profile || typeof msg.profile !== 'object' ||
+      Array.isArray(msg.profile)) {
+    return fail('invalid-profile', 'profile deve ser um objeto (save com evidência).');
+  }
+  if (!ipRateOk(conn.ip, 'profile-revalidate', 30, 3600000)) {
+    audit('warn', 'profile-revalidate-rate', acc.id, conn.player.pid, slotId);
+    return fail('rate-limited', 'Revalidações demais; aguarde.');
+  }
+  const mig = profile.migration || (profile.migration = {});
+  if (profile.origin === 'native' || mig.class === 'native-verified') {
+    const result = { t: 'profile-revalidate-result', opId, ok: true, slotId,
+      origin: 'native', class: 'native-verified', competitiveEligible: true,
+      alreadyVerified: true, released: { coins: 0, fish: 0, items: 0,
+        unlocks: 0, levelFrom: profile.level, levelTo: profile.level },
+      migration: mig, rev: profile.rev, profile: profileView(profile) };
+    opStore(acc.id, opId, result);
+    return conn.send(result);
+  }
+  const ev = migrationEvidence(msg.profile);
+  const original = mig.original || {};
+  const claimed = Math.max(profile.level,
+    Math.min(clampInt(msg.profile.level, 1, 100, 1),
+      original.level || profile.level));
+  const classification = classifyMigration(ev, claimed);
+  const fingerprint = profileFingerprint(msg.profile);
+  const levelFrom = profile.level;
+  // nível alvo: nunca acima do original importado nem do plausível novo;
+  // nunca abaixo do já ganho no servidor
+  const targetLevel = Math.max(profile.level,
+    Math.min(original.level || claimed, ev.plausibleLevel, claimed));
+  const released = { coins: 0, fish: 0, items: 0, unlocks: 0,
+    levelFrom, levelTo: targetLevel };
+  if (targetLevel > profile.level) {
+    profile.level = targetLevel;
+    if (original.xp) {
+      profile.xp = Math.min(original.xp,
+        Math.max(0, xpNeeded(profile.level) - 1));
+    }
+    syncUnlocks(profile);
+  }
+  const nowUnverified = classification.class === 'migrated-unverified' &&
+    mig.class === 'migrated-unverified';
+  const coinCap = Math.floor(coinsCapForLevel(profile.level) *
+    (nowUnverified ? 0.5 : 1));
+  const coinRelease = Math.max(0, Math.min(profile.heldCoins || 0,
+    coinCap - profile.coins));
+  if (coinRelease > 0) {
+    profile.coins += coinRelease;
+    profile.heldCoins -= coinRelease;
+    released.coins = coinRelease;
+  }
+  const held = profile.heldItems || (profile.heldItems =
+    { fish: [], materials: {}, baits: {}, potions: {}, auroraTotems: 0,
+      treasureMaps: [] });
+  const bagCap = nowUnverified ? 100 : 300;
+  const valueCap = Math.floor(coinsCapForLevel(profile.level) *
+    (nowUnverified ? 0.5 : 1));
+  let bagValue = profile.fishBag.reduce((a, f) => a + f.value, 0);
+  held.fish = (held.fish || []).filter(fish => {
+    if (profile.fishBag.length >= bagCap) return true;
+    if (bagValue + fish.value > valueCap && profile.fishBag.length > 0) {
+      return true;
+    }
+    profile.fishBag.push(fish);
+    bagValue += fish.value;
+    released.fish++;
+    return false;
+  });
+  const stackCap = nowUnverified ? 99 : 999;
+  for (const field of ['materials', 'baits', 'potions']) {
+    for (const [id, qty] of Object.entries(held[field] || {})) {
+      const room = Math.max(0, stackCap - (profile[field][id] || 0));
+      const move = Math.min(qty, room);
+      if (move > 0) {
+        profile[field][id] = (profile[field][id] || 0) + move;
+        held[field][id] -= move;
+        released.items += move;
+      }
+      if (held[field][id] <= 0) delete held[field][id];
+    }
+  }
+  const totemRoom = Math.max(0, (nowUnverified ? 5 : 50) - profile.auroraTotems);
+  const totemMove = Math.min(held.auroraTotems || 0, totemRoom);
+  if (totemMove > 0) {
+    profile.auroraTotems += totemMove;
+    held.auroraTotems -= totemMove;
+    released.items += totemMove;
+  }
+  const mapRoom = Math.max(0, (nowUnverified ? 5 : 20) -
+    profile.treasureMaps.length);
+  const mapsMove = (held.treasureMaps || []).splice(0, mapRoom);
+  profile.treasureMaps.push(...mapsMove);
+  released.items += mapsMove.length;
+  // desbloqueios em quarentena voltam se o nível (revalidado) sustenta
+  const hu = profile.heldUnlocks || (profile.heldUnlocks = {});
+  const releaseList = (list, reqOf, apply) => {
+    hu[list] = (hu[list] || []).filter(id => {
+      if (profile.level < reqOf(id)) return true;
+      apply(id);
+      released.unlocks++;
+      return false;
+    });
+  };
+  releaseList('rods', id => CAT.rods[id] ? CAT.rods[id].req : 999,
+    id => { if (!profile.ownedRods.includes(id)) profile.ownedRods.push(id); });
+  releaseList('boats', id => boatReqApprox(CAT.boats[id] || 0),
+    id => { if (!profile.ownedBoats.includes(id)) profile.ownedBoats.push(id); });
+  releaseList('companions', id => CAT.companions[id] ? CAT.companions[id].req : 999,
+    id => { if (!profile.companions.owned.includes(id)) profile.companions.owned.push(id); });
+  releaseList('lanterns', id => id === 'lamp_fantasma' ? 70 : 65,
+    id => { if (!profile.vertigoLanterns.includes(id)) profile.vertigoLanterns.push(id); });
+  releaseList('regions', id => CAT.regions[id] ? CAT.regions[id].req : 999,
+    id => { if (!profile.unlockedRegions.includes(id)) profile.unlockedRegions.push(id); });
+  const questReq = { q1: 1, q2: 5, q3: 10, q4: 15, q5: 10, q6: 25,
+    vq1: 65, vq2: 65, vq3: 65, vq4: 65, vq5: 65, vq6: 65, vq7: 65, vq8: 65 };
+  releaseList('quests', id => questReq[id] || 1, id => {
+    const q = profile.quests[id] || { prog: 0, done: false };
+    q.done = true;
+    q.prog = CAT.quests[id] ? CAT.quests[id].target : q.prog;
+    profile.quests[id] = q;
+  });
+  for (const [bid, n] of Object.entries(hu.bosses || {})) {
+    if (CAT.bosses[bid] && profile.level >= CAT.bosses[bid].minLevel) {
+      profile.defeatedBosses[bid] =
+        Math.max(profile.defeatedBosses[bid] || 0, n);
+      delete hu.bosses[bid];
+      released.unlocks++;
+    }
+  }
+  releaseList('discoveries', id => {
+    const d = CAT.discoveries[id];
+    return d && CAT.regions[d.region] ? CAT.regions[d.region].req : 999;
+  }, id => {
+    if (!profile.rebirth.discoveries.includes(id)) {
+      profile.rebirth.discoveries.push(id);
+    }
+  });
+  hu.mysteries = (hu.mysteries || []).filter(id => {
+    const m = CAT.mysteries[id];
+    if (!m || !m.clues.every(c => profile.rebirth.discoveries.includes(c))) {
+      return true;
+    }
+    if (!profile.rebirth.mysteriesDone.includes(id)) {
+      profile.rebirth.mysteriesDone.push(id);
+    }
+    released.unlocks++;
+    return false;
+  });
+  if (hu.vertigoMapOwned && profile.level >= 40) {
+    profile.vertigoMapOwned = true;
+    hu.vertigoMapOwned = false;
+    released.unlocks++;
+  }
+  if (hu.coldSuitOwned && profile.level >= 35) {
+    profile.coldSuitOwned = true;
+    hu.coldSuitOwned = false;
+    released.unlocks++;
+  }
+  const upgradeReq = { thermalSuit: 20, omniSuit: 50, abyssLantern: 15,
+    boatRadar: 25 };
+  for (const k of Object.keys(hu.craftedUpgrades || {})) {
+    if (hu.craftedUpgrades[k] && profile.level >= (upgradeReq[k] || 1)) {
+      profile.craftedUpgrades[k] = true;
+      delete hu.craftedUpgrades[k];
+      released.unlocks++;
+    }
+  }
+  hu.openedChests = (hu.openedChests || []).filter(id => {
+    if (CAT.regions[id] && profile.level < CAT.regions[id].req) return true;
+    if (!profile.openedChests.includes(id)) profile.openedChests.push(id);
+    released.unlocks++;
+    return false;
+  });
+  // conquistas em quarentena: só com classe evidência (coerência nova)
+  if (classification.class === 'migrated-evidence') {
+    const achLevelReq = { ach_nv10: 10, ach_nv25: 25, ach_nv50: 50,
+      ach_nv75: 75, ach_nv100: 100 };
+    hu.achievements = (hu.achievements || []).filter(id => {
+      if (achLevelReq[id] && profile.level < achLevelReq[id]) return true;
+      if (!profile.achievements.includes(id)) {
+        profile.achievements.push(id);
+        released.unlocks++;
+      }
+      return false;
+    });
+  }
+  syncUnlocks(profile);
+  // sobe de classe se a nova evidência sustenta o nível atual/original
+  const classFrom = mig.class;
+  if (classification.class === 'migrated-evidence' &&
+      ev.plausibleLevel >= Math.min(original.level || profile.level,
+        profile.level)) {
+    mig.class = 'migrated-evidence';
+    mig.competitiveEligible = true;
+  } else if (!mig.class) {
+    mig.class = classification.class;
+    mig.competitiveEligible = classification.competitiveEligible;
+  }
+  mig.evidence = ev;
+  mig.heldCoins = profile.heldCoins;
+  mig.revalidations = [...(mig.revalidations || []), {
+    at: now(), fingerprint, classFrom, classTo: mig.class,
+    evidence: ev.evidence, plausibleLevel: ev.plausibleLevel,
+    reasons: classification.reasons, released: { ...released },
+  }].slice(-20);
+  profile.rev++;
+  ledgerAppend(acc.id, slotId, opId, 'profile-revalidate',
+    { coins: released.coins },
+    { classFrom, classTo: mig.class, evidence: ev.evidence,
+      plausibleLevel: ev.plausibleLevel, released });
+  audit(mig.class === 'migrated-unverified' ? 'warn' : 'info',
+    'profile-revalidate-' + mig.class, acc.id, conn.player.pid,
+    `slot=${slotId} ${classFrom}->${mig.class} nivel=${levelFrom}->${profile.level} ` +
+    `liberado moedas=${released.coins} peixes=${released.fish} itens=${released.items} unlocks=${released.unlocks}`);
+  const result = { t: 'profile-revalidate-result', opId, ok: true, slotId,
+    origin: profile.origin, class: mig.class,
+    competitiveEligible: mig.competitiveEligible === true,
+    evidence: ev, reasons: classification.reasons, released,
+    migration: mig, rev: profile.rev, profile: profileView(profile) };
+  opStore(acc.id, opId, result);
+  saveStateNow('profile-revalidate');
   conn.send(result);
 }
 function handleProfileSync(conn, msg) {
@@ -4786,15 +5379,229 @@ function makeCatchSession(ticketId, roll, rodId, startedAt, ticketExpiresAt) {
     if (rodId === 'atlantida_rod' && at > 800 && rng() < 0.25) entry.cut = true;
     schedule.push(entry);
   }
+  // v18.1.1 desafio dinâmico: checkpoints com nonce gerado aqui e revelado
+  // só perto da hora (janela); o cliente ecoa challengeId nas amostras.
+  const checkpoints = [];
+  for (let atMs = 0; atMs <= maxDurationMs;
+       atMs += CFG.catchChallengeEveryMs) {
+    checkpoints.push({ atMs, id: newId('chk_', 9),
+      echoByElapsedMs: atMs + CFG.catchChallengeEchoMs });
+  }
   return {
     sessionId: ticketId, seed, startedAt, minDurationMs, maxDurationMs,
     expiresAt: Math.min(ticketExpiresAt, startedAt + maxDurationMs + 15000),
-    barWidth, progRate, decayRate, schedule,
+    barWidth, progRate, decayRate, schedule, checkpoints,
     serpente: roll.fish.id === 'serpente_ancia',
     // extras p/ o cliente renderizar a MESMA física do replay:
     springK, damping, maxVel, initialFishPos: 0.5, initialProgress,
     rarity: roll.fish.rarity,
   };
+}
+
+// ------------------------------------------------- v18.1.1 ticket states
+// Estados: created -> streaming -> (incomplete <-> streaming) ->
+// claim_pending -> completed | cancelled | expired. Terminal mantém o
+// ticket por OO_TICKET_KEEP_SEC p/ catch-status/cancel idempotentes e
+// depois é apagado pelo sweeper (sem ticket fantasma travando a conta).
+const TICKET_ACTIVE_STATES = new Set(['created', 'streaming',
+  'incomplete', 'claim_pending']);
+function ticketLastSample(ticket) {
+  const samples = ticket.samples || [];
+  return samples[samples.length - 1] || null;
+}
+function ticketResume(ticket) {
+  const last = ticketLastSample(ticket);
+  return {
+    nextSeq: last ? last.seq + 1 : 0,
+    lastSeq: last ? last.seq : null,
+    samples: (ticket.samples || []).length,
+    lastElapsedMs: last ? last.elapsedMs : null,
+    expiresAt: ticket.expiresAt,
+    sessionExpiresAt: ticket.session ? ticket.session.expiresAt : null,
+    serverElapsedMs: ticket.session
+      ? Math.max(0, now() - ticket.session.startedAt) : null,
+    canCancel: TICKET_ACTIVE_STATES.has(ticket.state),
+  };
+}
+function setTicketState(ticket, state, reason) {
+  if (ticket.state === state) return;
+  const from = ticket.state;
+  ticket.state = state;
+  ticket.stateChangedAt = now();
+  if (!TICKET_ACTIVE_STATES.has(state)) {
+    ticket.used = true;
+    ticket.terminalAt = now();
+    if (activeTicketByAccount.get(ticket.accountId) === ticket.ticketId) {
+      activeTicketByAccount.delete(ticket.accountId);
+    }
+  }
+  audit('info', 'catch-ticket-state', ticket.accountId, ticket.pid,
+    `${ticket.ticketId} ${from || '-'}->${state}${reason ? ' ' + reason : ''}`);
+}
+function expireTicketIfDue(ticket, t) {
+  if (!ticket || !TICKET_ACTIVE_STATES.has(ticket.state)) return false;
+  const sessionExpired = ticket.session && t > ticket.session.expiresAt;
+  if (t > ticket.expiresAt || sessionExpired) {
+    ticket.outcome = 'expired';
+    setTicketState(ticket, 'expired', sessionExpired ? 'session' : 'ttl');
+    return true;
+  }
+  return false;
+}
+// Agenda revelada em janela: só entradas até elapsed+lookahead. O seed e
+// o restante da agenda/checkpoints NUNCA vão ao cliente (v18.1 mandava a
+// agenda inteira + seed: dava p/ pré-computar o minigame offline).
+function catchWindowEntries(session, fromMs, toMs) {
+  return session.schedule.filter(e => e.atMs > fromMs && e.atMs <= toMs);
+}
+function currentChallenge(session, elapsedMs) {
+  let cur = null;
+  for (const cp of session.checkpoints || []) {
+    if (cp.atMs <= elapsedMs + 1000) cur = cp;
+    else break;
+  }
+  return cur ? { id: cur.id, atMs: cur.atMs,
+    echoByElapsedMs: cur.echoByElapsedMs } : null;
+}
+function publicCatchSession(ticket, elapsedMs) {
+  const session = ticket.session;
+  const elapsed = Math.max(0, Math.floor(elapsedMs || 0));
+  const toMs = elapsed + CFG.catchScheduleWindowMs;
+  // inclui a última entrada já vigente (alvo atual) + a janela futura
+  let current = session.schedule[0];
+  for (const e of session.schedule) {
+    if (e.atMs <= elapsed) current = e; else break;
+  }
+  const windowEntries = session.schedule
+    .filter(e => e.atMs > elapsed && e.atMs <= toMs);
+  const schedule = current && current.atMs <= elapsed
+    ? [current, ...windowEntries] : windowEntries;
+  ticket.revealedUntilMs = Math.max(ticket.revealedUntilMs || 0, toMs);
+  return {
+    sessionId: session.sessionId, startedAt: session.startedAt,
+    minDurationMs: session.minDurationMs,
+    maxDurationMs: session.maxDurationMs, expiresAt: session.expiresAt,
+    barWidth: session.barWidth, progRate: session.progRate,
+    decayRate: session.decayRate, schedule,
+    scheduleWindow: { fromMs: elapsed, toMs,
+      lookaheadMs: CFG.catchScheduleWindowMs,
+      complete: toMs >= session.maxDurationMs },
+    challenge: currentChallenge(session, elapsed),
+    serpente: session.serpente, springK: session.springK,
+    damping: session.damping, maxVel: session.maxVel,
+    initialFishPos: session.initialFishPos,
+    initialProgress: session.initialProgress, rarity: session.rarity,
+  };
+}
+function ticketView(ticket, includeSession) {
+  const elapsed = ticket.session
+    ? Math.max(0, now() - ticket.session.startedAt) : 0;
+  const view = { ticketId: ticket.ticketId, state: ticket.state,
+    outcome: ticket.outcome || null, rarity: ticket.rarity,
+    lineBreak: ticket.lineBreak === true,
+    createdAt: ticket.createdAt, expiresAt: ticket.expiresAt,
+    resume: ticketResume(ticket) };
+  if (includeSession && ticket.session &&
+      TICKET_ACTIVE_STATES.has(ticket.state)) {
+    view.session = publicCatchSession(ticket, elapsed);
+  }
+  return view;
+}
+function pushCatchWindow(ticket, force) {
+  if (!ticket.session || !TICKET_ACTIVE_STATES.has(ticket.state)) return;
+  const elapsed = Math.max(0, now() - ticket.session.startedAt);
+  const toMs = elapsed + CFG.catchScheduleWindowMs;
+  const prev = ticket.revealedUntilMs || 0;
+  const challenge = currentChallenge(ticket.session, elapsed);
+  const challengeNew = challenge &&
+    ticket.lastChallengeSentId !== challenge.id;
+  if (!force && toMs <= prev + 250 && !challengeNew) return;
+  const entries = catchWindowEntries(ticket.session, prev, toMs);
+  ticket.revealedUntilMs = Math.max(prev, toMs);
+  if (challenge) ticket.lastChallengeSentId = challenge.id;
+  if (!entries.length && !challengeNew && !force) return;
+  const msg = { t: 'catch-session-window', ticketId: ticket.ticketId,
+    state: ticket.state, resume: ticketResume(ticket),
+    window: { fromMs: prev, toMs,
+      lookaheadMs: CFG.catchScheduleWindowMs,
+      complete: toMs >= ticket.session.maxDurationMs,
+      schedule: entries, challenge } };
+  for (const conn of conns) {
+    if (!conn.closed && conn.accountId === ticket.accountId &&
+        conn.slotId === ticket.slotId && conn.player) {
+      conn.send(msg);
+    }
+  }
+}
+function sweepCatchTickets(t) {
+  for (const ticket of [...catchTickets.values()]) {
+    expireTicketIfDue(ticket, t);
+    if (TICKET_ACTIVE_STATES.has(ticket.state)) {
+      pushCatchWindow(ticket, false);
+    } else if (ticket.terminalAt &&
+        t - ticket.terminalAt > CFG.ticketKeepSec * 1000) {
+      catchTickets.delete(ticket.ticketId);
+      if (activeTicketByAccount.get(ticket.accountId) === ticket.ticketId) {
+        activeTicketByAccount.delete(ticket.accountId);
+      }
+    }
+  }
+}
+// Análise anti-bot das amostras. Sinais fracos (intervalos regulares,
+// rajada de chegada, barra colada) viram flag/auditoria, NÃO punição
+// sozinhos: o cliente real amostra a cada ~100ms (regular) e rede pode
+// entregar em rajada. Duro mesmo: seq/tempo/velocidade impossíveis e
+// checkpoint de desafio não ecoado na janela.
+function analyzeCatchSamples(ticket) {
+  const samples = ticket.samples || [];
+  const flags = [];
+  const session = ticket.session;
+  const lastElapsed = samples.length
+    ? samples[samples.length - 1].elapsedMs : 0;
+  const echoes = ticket.challengeEchoes || {};
+  const missingChallenges = [];
+  for (const cp of (session && session.checkpoints) || []) {
+    if (cp.atMs + 1000 > lastElapsed) continue;
+    if (ticket.challengeForgivenBeforeMs &&
+        cp.atMs < ticket.challengeForgivenBeforeMs) continue;
+    const echo = echoes[cp.id];
+    if (!echo || echo.elapsedMs > cp.echoByElapsedMs + 1500) {
+      missingChallenges.push(cp.atMs);
+    }
+  }
+  if (missingChallenges.length) flags.push('challenge-missing');
+  if (samples.length >= 20) {
+    const intervals = [];
+    for (let i = 1; i < samples.length; i++) {
+      intervals.push(samples[i].elapsedMs - samples[i - 1].elapsedMs);
+    }
+    const mean = intervals.reduce((a, b) => a + b, 0) / intervals.length;
+    const variance = intervals.reduce((a, b) =>
+      a + (b - mean) * (b - mean), 0) / intervals.length;
+    if (Math.sqrt(variance) < 2 && mean >= 20 && mean <= 250) {
+      flags.push('perfectly-regular-intervals');
+    }
+    let batch = 0;
+    for (let i = 1; i < samples.length; i++) {
+      if (samples[i].receivedAt && samples[i - 1].receivedAt &&
+          samples[i].receivedAt - samples[i - 1].receivedAt <= 2 &&
+          samples[i].elapsedMs - samples[i - 1].elapsedMs >= 50) batch++;
+    }
+    if (batch >= Math.max(5, samples.length * 0.5)) {
+      flags.push('batch-arrival');
+    }
+    let reversals = 0, prevDir = 0;
+    for (let i = 1; i < samples.length; i++) {
+      const dt = Math.max(1, samples[i].elapsedMs - samples[i - 1].elapsedMs);
+      const vel = (samples[i].barPos - samples[i - 1].barPos) / dt * 1000;
+      const dir = Math.abs(vel) > 2 ? Math.sign(vel) : 0;
+      if (dir && prevDir && dir !== prevDir) reversals++;
+      if (dir) prevDir = dir;
+    }
+    if (reversals >= samples.length * 0.6) flags.push('bar-jitter');
+  }
+  return { flags, missingChallenges,
+    samples: samples.length, lastElapsedMs: lastElapsed };
 }
 function replayCatchSession(session, samples) {
   const out = { outcome: 'incomplete', perfect: false, progress: session.initialProgress,
@@ -4864,27 +5671,40 @@ function replayCatchSession(session, samples) {
 }
 function handleCatchProgress(conn, msg) {
   const acc = getAccount(conn);
-  const fail = (code, message) => conn.send({ t: 'catch-progress-result',
-    ok: false, error: code, message, ticketId: msg.ticketId || null });
-  if (!acc) return fail('not-authenticated', 'catch-progress exige conta autenticada.');
+  const fail = (code, message, ticket, extra) => conn.send({
+    t: 'catch-progress-result', ok: false, error: code, message,
+    ticketId: msg.ticketId || null,
+    state: ticket ? ticket.state : 'unknown',
+    resume: ticket ? ticketResume(ticket) : null, ...(extra || {}) });
+  if (!acc) return fail('not-authenticated',
+    'catch-progress exige conta autenticada.', null);
   const ticket = catchTickets.get(msg.ticketId);
-  if (!ticket || ticket.accountId !== acc.id || ticket.slotId !== conn.slotId ||
-      ticket.used) {
+  if (!ticket || ticket.accountId !== acc.id || ticket.slotId !== conn.slotId) {
     audit('warn', 'catch-progress-bad-ticket', acc.id, conn.player.pid,
       String(msg.ticketId));
-    return fail('ticket-invalid', 'Ticket inexistente, usado ou de outra conta/slot.');
+    return fail('ticket-invalid',
+      'Ticket inexistente ou de outra conta/slot.', null);
+  }
+  expireTicketIfDue(ticket, now());
+  if (!TICKET_ACTIVE_STATES.has(ticket.state)) {
+    return fail(ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
+      'Ticket em estado terminal (' + ticket.state + '); sem amostras novas.',
+      ticket);
+  }
+  if (ticket.state === 'claim_pending') {
+    return fail('claim-pending', 'Finalização em andamento.', ticket);
   }
   const session = ticket.session;
   const seq = Number(msg.seq), elapsedMs = Number(msg.elapsedMs);
   const barPos = Number(msg.barPos);
-  const reject = (code, detail) => {
+  const reject = (code, detail, extra) => {
     ticket.invalidSamples = (ticket.invalidSamples || 0) + 1;
     ticket._auditFlags = ticket._auditFlags || {};
     if (!ticket._auditFlags[code]) {
       ticket._auditFlags[code] = 1;
       audit('warn', 'catch-progress-' + code, acc.id, conn.player.pid, detail);
     }
-    return fail(code, 'Amostra de progresso recusada: ' + detail);
+    return fail(code, 'Amostra de progresso recusada: ' + detail, ticket, extra);
   };
   if (!Number.isInteger(seq) || seq < 0 || !Number.isFinite(elapsedMs) ||
       elapsedMs < 0 || !Number.isFinite(barPos) || barPos < 0 || barPos > 1) {
@@ -4892,15 +5712,37 @@ function handleCatchProgress(conn, msg) {
   }
   const samples = ticket.samples || (ticket.samples = []);
   const last = samples[samples.length - 1];
-  if (last && seq <= last.seq) return reject('seq-not-monotonic', 'seq ' + seq);
-  if (last && elapsedMs <= last.elapsedMs) {
-    return reject('elapsed-not-monotonic', 'elapsedMs ' + elapsedMs);
+  if (last && seq === last.seq) {
+    return reject('seq-not-monotonic', 'amostra duplicada seq ' + seq,
+      { detailKind: 'duplicate-sample' });
+  }
+  if (last && seq < last.seq) {
+    return reject('seq-not-monotonic', 'amostra fora de ordem seq ' + seq,
+      { detailKind: 'out-of-order-sample' });
+  }
+  if (last && seq > last.seq + 1) {
+    return reject('seq-gap',
+      `seq ${seq} pula o esperado ${last.seq + 1}; reenvie a partir dele`,
+      { detailKind: 'seq-gap' });
+  }
+  if (!last && seq > 1) {
+    return reject('seq-gap', 'primeira amostra deve ter seq 0 ou 1',
+      { detailKind: 'seq-gap' });
+  }
+  if (last && elapsedMs === last.elapsedMs) {
+    return reject('elapsed-not-monotonic', 'elapsedMs duplicado ' + elapsedMs,
+      { detailKind: 'duplicate-sample' });
+  }
+  if (last && elapsedMs < last.elapsedMs) {
+    return reject('elapsed-not-monotonic',
+      'elapsedMs fora de ordem ' + elapsedMs,
+      { detailKind: 'out-of-order-sample' });
   }
   if (elapsedMs > session.maxDurationMs + 15000) {
     return reject('elapsed-out-of-range', 'elapsedMs ' + elapsedMs);
   }
   // relógio: amostra não pode estar no futuro do servidor (+2s de folga) nem
-  // atrasada demais (-8s: início do minigame após a mordida)
+  // atrasada demais (-8s: atraso de rede/reconexão dentro da folga)
   const serverElapsed = now() - session.startedAt;
   if (elapsedMs > serverElapsed + 2000) {
     return reject('elapsed-ahead-of-server',
@@ -4916,20 +5758,63 @@ function handleCatchProgress(conn, msg) {
     if (vel > 3.5 + 0.08 / Math.max(dtSec, 0.001)) {
       return reject('bar-velocity', `velocidade da barra ${vel.toFixed(2)}/s`);
     }
+    if (elapsedMs - last.elapsedMs > 700) {
+      // pausa/minimizar: amostra aceita, mas o replay marca stream-gap e o
+      // claim volta catch-incomplete (cancelar é a saída limpa)
+      ticket.gapDetected = true;
+      if (!ticket._gapAudited) {
+        ticket._gapAudited = true;
+        audit('warn', 'catch-progress-stream-gap', acc.id, conn.player.pid,
+          `gap ${elapsedMs - last.elapsedMs}ms em ${ticket.ticketId}`);
+      }
+    }
+  }
+  // desafio dinâmico: eco válido é registrado; id desconhecido recusa a
+  // amostra; eco atrasado é registrado mas não salva o checkpoint
+  let challengeId = null;
+  if (msg.challengeId !== undefined && msg.challengeId !== null &&
+      msg.challengeId !== '') {
+    challengeId = String(msg.challengeId);
+    const cp = (session.checkpoints || []).find(c => c.id === challengeId);
+    if (!cp) {
+      return reject('challenge-unknown',
+        'challengeId não pertence a esta sessão');
+    }
+    ticket.challengeEchoes = ticket.challengeEchoes || {};
+    if (!ticket.challengeEchoes[challengeId]) {
+      ticket.challengeEchoes[challengeId] = {
+        seq, elapsedMs: Math.round(elapsedMs), receivedAt: now(),
+        late: elapsedMs > cp.echoByElapsedMs + 1500 };
+    }
   }
   if (samples.length >= 2000) return reject('too-many-samples', 'teto de amostras');
-  samples.push({ seq, elapsedMs: Math.round(elapsedMs), barPos });
-  // sem resposta em sucesso: stream de ~100ms não precisa de ack
+  samples.push({ seq, elapsedMs: Math.round(elapsedMs), barPos,
+    receivedAt: now(), challengeId });
+  ticket.lastProgressAt = now();
+  ticket.disconnectedAt = null;
+  if (ticket.state === 'created' || ticket.state === 'incomplete') {
+    setTicketState(ticket, 'streaming', 'progress');
+  }
+  pushCatchWindow(ticket, false);
+  // sem ack em sucesso: stream de ~100ms; janela nova chega como
+  // catch-session-window quando a agenda avança
 }
 function handleCatchTicket(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
-  const fail = (code, message) => conn.send({ t: 'catch-ticket-result', opId,
-    ok: false, error: code, message });
+  const fail = (code, message, extra) => conn.send({
+    t: 'catch-ticket-result', opId, ok: false, error: code, message,
+    state: (extra && extra.state) || null, ...(extra || {}) });
   if (!opId) return fail('invalid-op', 'catch-ticket precisa de opId válido.');
   const acc = getAccount(conn);
   if (!acc) return fail('not-authenticated', 'catch-ticket exige conta autenticada.');
   const replay = opReplay(acc.id, opId);
-  if (replay) return conn.send({ ...replay, replayed: true });
+  if (replay) {
+    const existing = replay.ticketId ? catchTickets.get(replay.ticketId) : null;
+    if (existing) expireTicketIfDue(existing, now());
+    return conn.send({ ...replay, replayed: true,
+      state: existing ? existing.state : replay.state,
+      resume: existing ? ticketResume(existing) : replay.resume });
+  }
   if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
   const profile = getProfile(conn);
   if (!profile) return fail('no-profile', 'Sem perfil neste slot (profile-import primeiro).');
@@ -4942,12 +5827,31 @@ function handleCatchTicket(conn, msg) {
   const existingId = activeTicketByAccount.get(acc.id);
   if (existingId) {
     const existing = catchTickets.get(existingId);
-    if (existing && existing.expiresAt > t && !existing.used) {
-      return fail('ticket-active',
-        'Já há uma pescaria em andamento nesta conta (1 ticket ativo).');
+    if (existing) {
+      expireTicketIfDue(existing, t);
+      // incompleto velho/desconectado há >30s sem progresso: o pedido novo
+      // abandona o antigo (cancelado, sem recompensa) em vez de travar
+      const staleIncomplete = existing.state === 'incomplete' &&
+        existing.disconnectedAt && t - existing.disconnectedAt > 30000 &&
+        (!existing.lastProgressAt || t - existing.lastProgressAt > 30000);
+      if (staleIncomplete) {
+        existing.outcome = 'cancelled';
+        setTicketState(existing, 'cancelled', 'stale-incomplete');
+        audit('warn', 'catch-ticket-stale-cancelled', acc.id, p.pid,
+          existing.ticketId);
+      }
     }
-    catchTickets.delete(existingId);
-    activeTicketByAccount.delete(acc.id);
+    if (existing && TICKET_ACTIVE_STATES.has(existing.state)) {
+      // duas capturas simultâneas na mesma conta: a segunda é recusada
+      // com o estado/resume da ativa (retomar ou catch-cancel)
+      return fail('ticket-active',
+        'Já há uma pescaria em andamento nesta conta (1 ticket ativo). ' +
+        'Retome com catch-status ou cancele com catch-cancel.',
+        { state: existing.state, activeTicket: ticketView(existing, false) });
+    }
+    if (activeTicketByAccount.get(acc.id) === existingId) {
+      activeTicketByAccount.delete(acc.id);
+    }
   }
   const rodId = typeof msg.rodId === 'string' && msg.rodId ? msg.rodId : profile.equippedRod;
   if (!CAT.rods[rodId] || !profile.ownedRods.includes(rodId)) {
@@ -5023,7 +5927,11 @@ function handleCatchTicket(conn, msg) {
     maxKg: roll.maxKg, lineBreak: roll.lineBreak,
     oceanEv: roll.oceanEv, inGhostPool: roll.inGhostPool,
     passive: roll.passive, aurora: conn.room.aurora,
-    createdAt: t, expiresAt: t + envNum('OO_TICKET_TTL_SEC', 120) * 1000, used: false };
+    createdAt: t, expiresAt: t + envNum('OO_TICKET_TTL_SEC', 120) * 1000,
+    used: false, state: 'created', outcome: null, stateChangedAt: t,
+    terminalAt: null, lastProgressAt: null, disconnectedAt: null,
+    revealedUntilMs: 0, lastChallengeSentId: null, challengeEchoes: {},
+    challengeForgivenBeforeMs: 0, gapDetected: false };
   ticket.session = makeCatchSession(ticket.ticketId, roll, rodId, t,
     ticket.expiresAt);
   ticket.samples = [];
@@ -5032,10 +5940,14 @@ function handleCatchTicket(conn, msg) {
   activeTicketByAccount.set(acc.id, ticket.ticketId);
   const shape = (CAT.fishExtra[roll.fish.id] || [])[4] || 'dart';
   const response = { t: 'catch-ticket-result', opId, ok: true,
-    ticketId: ticket.ticketId, rarity: ticket.rarity, shape,
+    ticketId: ticket.ticketId, state: ticket.state,
+    rarity: ticket.rarity, shape,
     lineBreak: ticket.lineBreak, expiresAt: ticket.expiresAt,
-    session: ticket.session,
+    session: publicCatchSession(ticket, 0),
+    resume: ticketResume(ticket),
     region: ticket.region, wormholeRegion: roll.wormholeRegion || undefined };
+  ticket.lastChallengeSentId = response.session.challenge
+    ? response.session.challenge.id : null;
   opStore(acc.id, opId, response);
   conn.send(response);
 }
@@ -5080,38 +5992,47 @@ function advanceQuestsCatch(profile, fish, mutation, vertigo) {
 }
 function handleCatchClaim(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
-  const fail = (code, message) => conn.send({ t: 'catch-result', opId, ok: false,
-    error: code, message, profile: profileView(getProfile(conn)),
-    rev: getProfile(conn) ? getProfile(conn).rev : 0 });
-  if (!opId) return fail('invalid-op', 'catch-claim precisa de opId válido.');
+  const fail = (code, message, ticket, extra) => conn.send({
+    t: 'catch-result', opId, ok: false, error: code, message,
+    ticketId: msg.ticketId || null,
+    state: ticket ? ticket.state : 'unknown',
+    resume: ticket ? ticketResume(ticket) : null,
+    profile: profileView(getProfile(conn)),
+    rev: getProfile(conn) ? getProfile(conn).rev : 0, ...(extra || {}) });
+  if (!opId) return fail('invalid-op', 'catch-claim precisa de opId válido.', null);
   const acc = getAccount(conn);
-  if (!acc) return fail('not-authenticated', 'catch-claim exige conta autenticada.');
+  if (!acc) return fail('not-authenticated', 'catch-claim exige conta autenticada.', null);
   const replay = opReplay(acc.id, opId);
   if (replay) {
     const profile = getProfile(conn);
     return conn.send({ ...replay, replayed: true, profile: profileView(profile),
       rev: profile ? profile.rev : replay.rev });
   }
-  if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
+  if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).', null);
   const profile = getProfile(conn);
-  if (!profile) return fail('no-profile', 'Sem perfil neste slot.');
-  if (!checkSeq(acc, msg)) return fail('stale-seq', 'seq velho/repetido (anti-replay).');
+  if (!profile) return fail('no-profile', 'Sem perfil neste slot.', null);
+  if (!checkSeq(acc, msg)) return fail('stale-seq', 'seq velho/repetido (anti-replay).', null);
   const ticket = catchTickets.get(msg.ticketId);
   if (!ticket || ticket.accountId !== acc.id || ticket.slotId !== conn.slotId) {
     audit('warn', 'catch-claim-bad-ticket', acc.id, conn.player.pid, String(msg.ticketId));
-    return fail('ticket-invalid', 'Ticket inexistente ou de outra conta/slot.');
+    return fail('ticket-invalid', 'Ticket inexistente ou de outra conta/slot.', null);
   }
-  if (ticket.used) return fail('ticket-used', 'Ticket já usado (uso único).');
   const t = now();
-  if (t > ticket.expiresAt) {
-    ticket.used = true;
-    if (activeTicketByAccount.get(acc.id) === ticket.ticketId) {
-      activeTicketByAccount.delete(acc.id);
-    }
-    return fail('ticket-expired', 'Ticket expirou (120s); pesque de novo.');
+  expireTicketIfDue(ticket, t);
+  if (ticket.state === 'expired') {
+    return fail('ticket-expired', 'Ticket/sessão expirou; sem recompensa, pesque de novo.', ticket);
   }
-  // v18.1: outcome/perfect/escaped/line-break do cliente são IGNORADOS.
-  // Quem decide é o replay do servidor sobre o stream catch-progress.
+  if (!TICKET_ACTIVE_STATES.has(ticket.state)) {
+    return fail('ticket-used',
+      'Ticket já finalizado (' + ticket.state + '); uso único, sem 2ª recompensa.',
+      ticket);
+  }
+  if (ticket.state === 'claim_pending') {
+    return fail('claim-pending', 'Finalização já em andamento.', ticket);
+  }
+  // outcome/perfect/escaped/line-break do cliente são IGNORADOS (auditoria).
+  // Quem decide: replay do servidor (captura/fuga/perfect) ou o line-break
+  // pré-determinado pelo peso no sorteio do servidor.
   if (msg.outcome !== undefined || msg.perfect !== undefined ||
       msg.escaped !== undefined || msg.lineBreak !== undefined) {
     audit('warn', 'catch-claim-client-outcome-ignored', acc.id,
@@ -5121,49 +6042,63 @@ function handleCatchClaim(conn, msg) {
   const session = ticket.session;
   if (!session) {
     audit('high', 'catch-claim-no-session', acc.id, conn.player.pid, ticket.ticketId);
-    return fail('ticket-invalid', 'Ticket sem sessão de pesca (v18.1).');
-  }
-  if (t > session.expiresAt) {
-    ticket.used = true;
-    if (activeTicketByAccount.get(acc.id) === ticket.ticketId) {
-      activeTicketByAccount.delete(acc.id);
-    }
-    audit('warn', 'catch-claim-session-expired', acc.id, conn.player.pid, ticket.ticketId);
-    return fail('ticket-expired', 'Sessão de pesca expirou; sem recompensa.');
+    return fail('ticket-invalid', 'Ticket sem sessão de pesca.', ticket);
   }
   const serverElapsed = t - session.startedAt;
-  const incomplete = (reason, progress) => {
+  setTicketState(ticket, 'claim_pending', 'claim');
+  const incomplete = (reason, progress, extra) => {
+    // ticket NÃO é consumido: estado incomplete, resume p/ continuar o
+    // stream e finalizar de novo (retry) até expirar ou cancelar
+    setTicketState(ticket, 'incomplete', reason);
     audit('warn', 'catch-incomplete', acc.id, conn.player.pid,
       `${reason} elapsed=${serverElapsed} min=${session.minDurationMs} progress=${progress}`);
     return conn.send({ t: 'catch-result', opId, ok: false,
       error: 'catch-incomplete', reason, progress,
-      message: 'Pescaria ainda não terminou no replay do servidor (continue o minigame e transmita catch-progress).',
-      profile: profileView(profile), rev: profile.rev });
+      ticketId: ticket.ticketId, state: ticket.state,
+      resume: ticketResume(ticket),
+      message: 'Pescaria ainda não terminou no replay do servidor ' +
+        '(continue o minigame, transmita catch-progress e finalize de novo; ' +
+        'ou cancele com catch-cancel).',
+      profile: profileView(profile), rev: profile.rev, ...(extra || {}) });
   };
-  if (serverElapsed < session.minDurationMs) {
-    return incomplete('min-duration', null);
-  }
-  const replayResult = replayCatchSession(session, ticket.samples || []);
-  let outcome;
+  let outcome, replayResult;
   if (ticket.lineBreak) {
-    // linha arrebenta pelo peso (pré-determinado), mas só após jogar a
-    // sessão mínima com stream válido
-    if ((ticket.samples || []).length < 3) {
-      return incomplete(replayResult.reason || 'no-progress-stream',
-        replayResult.progress);
+    // CORREÇÃO v18.1.1: line-break é pré-determinado pelo peso sorteado no
+    // servidor e o cliente reivindica na hora, sem minigame/stream. Não
+    // exigir minDurationMs nem amostras (era incompatível e travava o
+    // ticket); só um mínimo anti-spam e autenticidade do ticket. O
+    // resultado é FORÇADO line-break: nunca vira captura.
+    if (serverElapsed < CFG.lineBreakMinMs) {
+      return incomplete('line-break-too-early', null,
+        { retryAfterMs: CFG.lineBreakMinMs - serverElapsed });
     }
     outcome = 'line-break';
-  } else if (replayResult.outcome === 'incomplete') {
-    // ticket NÃO é consumido: o jogador pode continuar e claimar de novo
-    // (até maxDuration/expirar, quando vira fuga/expirado sem recompensa)
-    return incomplete(replayResult.reason, replayResult.progress);
+    replayResult = { outcome: 'line-break', perfect: false, progress: null,
+      durationMs: serverElapsed, reason: 'predetermined-weight' };
   } else {
+    if (serverElapsed < session.minDurationMs) {
+      return incomplete('min-duration', null,
+        { retryAfterMs: session.minDurationMs - serverElapsed });
+    }
+    replayResult = replayCatchSession(session, ticket.samples || []);
+    const analysis = analyzeCatchSamples(ticket);
+    replayResult.antiCheat = analysis;
+    if (analysis.flags.length) {
+      audit('warn', 'catch-anticheat-flags', acc.id, conn.player.pid,
+        ticket.ticketId + ' ' + analysis.flags.join(','));
+    }
+    if (replayResult.outcome === 'incomplete') {
+      return incomplete(replayResult.reason, replayResult.progress,
+        { antiCheat: analysis });
+    }
+    if (analysis.missingChallenges.length) {
+      return incomplete('challenge-missing', replayResult.progress,
+        { antiCheat: analysis });
+    }
     outcome = replayResult.outcome;
   }
-  ticket.used = true;
-  if (activeTicketByAccount.get(acc.id) === ticket.ticketId) {
-    activeTicketByAccount.delete(acc.id);
-  }
+  ticket.outcome = outcome;
+  setTicketState(ticket, 'completed', outcome);
   const ench = ticket.enchantId ? CAT.enchants[ticket.enchantId] : null;
   // durabilidade cai em captura/fuga/linha arrebentada (regra do cliente)
   const durMax = 100 + ((ench && ench.durabilityAdd) || 0);
@@ -5177,6 +6112,8 @@ function handleCatchClaim(conn, msg) {
     ledgerAppend(acc.id, conn.slotId, opId, 'catch-' + (ticket.lineBreak ? 'line-break' : outcome),
       {}, { fishId: ticket.fishId });
     const response = { t: 'catch-result', opId, ok: true,
+      ticketId: ticket.ticketId, state: ticket.state,
+      resume: ticketResume(ticket),
       outcome: ticket.lineBreak ? 'line-break' : outcome, fish: null,
       perfect: false, replay: replayResult,
       profile: profileView(profile), rev: profile.rev };
@@ -5322,12 +6259,113 @@ function handleCatchClaim(conn, msg) {
   room.broadcastGoal();
   onValidatedCatch(conn, profile, sp, mut, copies, weight, ticket);
   const response = { t: 'catch-result', opId, ok: true, outcome: 'caught',
+    ticketId: ticket.ticketId, state: ticket.state,
+    resume: ticketResume(ticket),
     fish: minted[0], fishes: minted, copies, xpGain, perfect, extras,
     replay: replayResult,
     huntUntil: profile.huntUntil, profile: profileView(profile), rev: profile.rev };
   opStore(acc.id, opId, response);
   saveStateNow('catch-claim');
   conn.send(response);
+}
+
+// v18.1.1 catch-cancel: cancela o ticket ativo sem recompensa (isca e
+// durabilidade intactas). Idempotente: repetir no mesmo ticket devolve o
+// mesmo estado cancelled; ticket já completed/expired não muda.
+function handleCatchCancel(conn, msg) {
+  const opId = validOpId(msg.opId) ? msg.opId : null;
+  const acc = getAccount(conn);
+  const fail = (code, message, ticket) => conn.send({
+    t: 'catch-cancel-result', opId, ok: false, error: code, message,
+    ticketId: msg.ticketId || null,
+    state: ticket ? ticket.state : 'unknown',
+    resume: ticket ? ticketResume(ticket) : null });
+  if (!acc) return fail('not-authenticated',
+    'catch-cancel exige conta autenticada.', null);
+  if (opId) {
+    const replay = opReplay(acc.id, opId);
+    if (replay) return conn.send({ ...replay, replayed: true });
+  }
+  const ticket = catchTickets.get(msg.ticketId);
+  if (!ticket || ticket.accountId !== acc.id || ticket.slotId !== conn.slotId) {
+    audit('warn', 'catch-cancel-bad-ticket', acc.id, conn.player.pid,
+      String(msg.ticketId));
+    return fail('ticket-invalid',
+      'Ticket inexistente ou de outra conta/slot.', null);
+  }
+  expireTicketIfDue(ticket, now());
+  if (ticket.state === 'cancelled') {
+    const result = { t: 'catch-cancel-result', opId, ok: true,
+      ticketId: ticket.ticketId, state: 'cancelled',
+      alreadyCancelled: true, outcome: 'cancelled',
+      resume: ticketResume(ticket) };
+    if (opId) opStore(acc.id, opId, result);
+    return conn.send(result);
+  }
+  if (!TICKET_ACTIVE_STATES.has(ticket.state)) {
+    return fail(ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
+      'Ticket já finalizado (' + ticket.state + '); nada a cancelar.', ticket);
+  }
+  ticket.outcome = 'cancelled';
+  setTicketState(ticket, 'cancelled', 'client-cancel');
+  ledgerAppend(acc.id, conn.slotId, opId, 'catch-cancelled', {},
+    { ticketId: ticket.ticketId, samples: (ticket.samples || []).length });
+  audit('info', 'catch-cancelled', acc.id, conn.player.pid, ticket.ticketId);
+  const result = { t: 'catch-cancel-result', opId, ok: true,
+    ticketId: ticket.ticketId, state: 'cancelled',
+    alreadyCancelled: false, outcome: 'cancelled',
+    resume: ticketResume(ticket) };
+  if (opId) opStore(acc.id, opId, result);
+  saveStateNow('catch-cancel');
+  conn.send(result);
+}
+// v18.1.1 catch-status: consulta/recuperação após reconectar. Sem
+// ticketId devolve o ticket ativo da conta (ou state null). Com ticketId
+// exige posse (conta+slot). Ticket ativo volta com a janela atual da
+// agenda + desafio + resume (nextSeq) p/ retomar o minigame.
+function handleCatchStatus(conn, msg) {
+  const opId = validOpId(msg.opId) ? msg.opId : null;
+  const acc = getAccount(conn);
+  const fail = (code, message, ticket) => conn.send({
+    t: 'catch-status-result', opId, ok: false, error: code, message,
+    ticketId: msg.ticketId || null,
+    state: ticket ? ticket.state : 'unknown',
+    resume: ticket ? ticketResume(ticket) : null });
+  if (!acc) return fail('not-authenticated',
+    'catch-status exige conta autenticada.', null);
+  let ticket = null;
+  if (msg.ticketId) {
+    ticket = catchTickets.get(msg.ticketId);
+    if (!ticket || ticket.accountId !== acc.id ||
+        ticket.slotId !== conn.slotId) {
+      audit('warn', 'catch-status-bad-ticket', acc.id, conn.player.pid,
+        String(msg.ticketId));
+      return fail('ticket-invalid',
+        'Ticket inexistente ou de outra conta/slot.', null);
+    }
+  } else {
+    const activeId = activeTicketByAccount.get(acc.id);
+    ticket = activeId ? catchTickets.get(activeId) : null;
+    if (ticket && ticket.slotId !== conn.slotId) ticket = null;
+    if (!ticket) {
+      return conn.send({ t: 'catch-status-result', opId, ok: true,
+        ticketId: null, state: null, active: false, resume: null });
+    }
+  }
+  expireTicketIfDue(ticket, now());
+  if (TICKET_ACTIVE_STATES.has(ticket.state) && ticket.disconnectedAt) {
+    // checkpoints vencidos durante a queda não punem a reconexão: o
+    // desafio atual (na janela devolvida) é o que precisa ser ecoado
+    const elapsed = Math.max(0, now() - ticket.session.startedAt);
+    ticket.challengeForgivenBeforeMs = Math.max(
+      ticket.challengeForgivenBeforeMs || 0, elapsed);
+    ticket.disconnectedAt = null;
+    audit('info', 'catch-status-resume', acc.id, conn.player.pid,
+      ticket.ticketId + ' state=' + ticket.state);
+  }
+  conn.send({ t: 'catch-status-result', opId, ok: true,
+    active: TICKET_ACTIVE_STATES.has(ticket.state),
+    ...ticketView(ticket, true) });
 }
 function consumeTicketBait(profile, ticket, ench) {
   if (!ticket.baitId) return;
@@ -5361,22 +6399,37 @@ function ensureTournament(t) {
   }
   return actGlobal.tournament;
 }
+function scoreClass(s) {
+  if (s.class) return s.class;
+  return s.origin === 'native' ? 'native-verified' : 'migrated-evidence';
+}
+function scoreEligible(s) {
+  return s.competitiveEligible !== false &&
+    scoreClass(s) !== 'migrated-unverified';
+}
 function finalizeTournament(tour) {
+  // v18.1.1: migrated-unverified NÃO entra no pódio/temporada/prêmios
+  // (quadro separado unverifiedRanking); native-verified e
+  // migrated-evidence competem no geral.
   const ranked = Object.entries(tour.scores)
     .map(([accountId, s]) => ({ accountId, ...s }))
+    .filter(scoreEligible)
     .sort((a, b) => b.points - a.points || b.bestKg - a.bestKg);
   tour.podium = ranked.slice(0, 3).map((r, i) => ({
     accountId: r.accountId, name: r.name, points: r.points, place: i + 1,
-    origin: r.origin === 'native' ? 'native' : 'migrated' }));
+    origin: r.origin === 'native' ? 'native' : 'migrated',
+    class: scoreClass(r), competitiveEligible: true }));
   const season = seasonId(tour.startsAt);
   if (!actGlobal.seasonRanks[season]) actGlobal.seasonRanks[season] = {};
   const ranks = actGlobal.seasonRanks[season];
   for (const r of ranked) {
     const rec = ranks[r.accountId] || { name: r.name, points: 0, wins: 0,
-      origin: r.origin === 'native' ? 'native' : 'migrated' };
+      origin: r.origin === 'native' ? 'native' : 'migrated',
+      class: scoreClass(r), competitiveEligible: true };
     rec.name = r.name; rec.points += r.points;
     // quem pontuou com perfil migrado não entra no quadro nativo
     if (r.origin !== 'native') rec.origin = 'migrated';
+    if (scoreClass(r) !== 'native-verified') rec.class = scoreClass(r);
     ranks[r.accountId] = rec;
   }
   const prizes = [50000, 30000, 15000];
@@ -5509,11 +6562,21 @@ function onValidatedCatch(conn, profile, sp, mut, copies, weight, ticket) {
   const t = now();
   const points = (TOURNAMENT_POINTS[RARITY_RANK[sp.rarity]] || 1) * copies;
   const tour = ensureTournament(t);
+  const profClass = (profile.migration && profile.migration.class) ||
+    (profile.origin === 'native' ? 'native-verified' : 'migrated-evidence');
   const rec = tour.scores[acc.id] ||
     { name: conn.player.name, points: 0, catches: 0, bestKg: 0, slotId: conn.slotId,
-      origin: profile.origin === 'native' ? 'native' : 'migrated' };
+      origin: profile.origin === 'native' ? 'native' : 'migrated',
+      class: profClass,
+      competitiveEligible: profClass !== 'migrated-unverified' };
   rec.name = conn.player.name; rec.slotId = conn.slotId;
   if (profile.origin !== 'native') rec.origin = 'migrated';
+  rec.class = profClass;
+  rec.competitiveEligible = profClass !== 'migrated-unverified';
+  if (!rec.competitiveEligible) {
+    audit('info', 'tournament-unverified-excluded', acc.id, conn.player.pid,
+      'captura pontua só no quadro unverifiedRanking até revalidar');
+  }
   rec.points += points; rec.catches += copies;
   rec.bestKg = Math.max(rec.bestKg, weight);
   tour.scores[acc.id] = rec;
@@ -5534,31 +6597,32 @@ function actSummary(room) {
   const meter = ensureMeter(t);
   const season = seasonId(t);
   const ranks = actGlobal.seasonRanks[season] || {};
+  const tourEntry = s => ({ name: s.name, points: s.points,
+    catches: s.catches, bestKg: s.bestKg,
+    origin: s.origin === 'native' ? 'native' : 'migrated',
+    class: scoreClass(s), competitiveEligible: scoreEligible(s) });
+  const seasonEntry = s => ({ name: s.name, points: s.points, wins: s.wins,
+    origin: s.origin === 'native' ? 'native' : 'migrated',
+    class: scoreClass(s), competitiveEligible: scoreEligible(s) });
+  const board = (obj, entry, pred) => Object.entries(obj)
+    .filter(([, s]) => pred(s)).map(([, s]) => entry(s))
+    .sort((a, b) => b.points - a.points).slice(0, 10);
   return {
     tournament: { id: tour.id, endsAt: tour.endsAt,
-      ranking: Object.entries(tour.scores)
-        .map(([accountId, s]) => ({ name: s.name, points: s.points,
-          catches: s.catches, bestKg: s.bestKg,
-          origin: s.origin === 'native' ? 'native' : 'migrated' }))
-        .sort((a, b) => b.points - a.points).slice(0, 10),
-      // quadro nativo separado: migrados aparecem no geral (com selo),
-      // nunca no nativo
-      nativeRanking: Object.entries(tour.scores)
-        .filter(([, s]) => s.origin === 'native')
-        .map(([accountId, s]) => ({ name: s.name, points: s.points,
-          catches: s.catches, bestKg: s.bestKg, origin: 'native' }))
-        .sort((a, b) => b.points - a.points).slice(0, 10),
+      // geral competitivo: native-verified + migrated-evidence;
+      // migrated-unverified fica SÓ no unverifiedRanking
+      ranking: board(tour.scores, tourEntry, scoreEligible),
+      nativeRanking: board(tour.scores, tourEntry,
+        s => scoreClass(s) === 'native-verified'),
+      unverifiedRanking: board(tour.scores, tourEntry,
+        s => !scoreEligible(s)),
       podium: tour.podium },
     season: { id: season,
-      ranking: Object.entries(ranks)
-        .map(([accountId, s]) => ({ name: s.name, points: s.points, wins: s.wins,
-          origin: s.origin === 'native' ? 'native' : 'migrated' }))
-        .sort((a, b) => b.points - a.points).slice(0, 10),
-      nativeRanking: Object.entries(ranks)
-        .filter(([, s]) => s.origin === 'native')
-        .map(([accountId, s]) => ({ name: s.name, points: s.points, wins: s.wins,
-          origin: 'native' }))
-        .sort((a, b) => b.points - a.points).slice(0, 10) },
+      ranking: board(ranks, seasonEntry, scoreEligible),
+      nativeRanking: board(ranks, seasonEntry,
+        s => scoreClass(s) === 'native-verified'),
+      unverifiedRanking: board(ranks, seasonEntry,
+        s => !scoreEligible(s)) },
     missions: { id: missions.id, endsAt: missions.endsAt,
       items: missions.items.map(m => ({ id: m.id, type: m.type, rarity: m.rarity || null,
         target: m.target, prog: m.prog, done: m.done, rewardCoins: m.rewardCoins,
@@ -6743,6 +7807,8 @@ const tickTimer = setInterval(() => {
   for (const room of [...rooms.values()]) {
     try { tickRoom(room, t); } catch (e) { console.error('[erro] tick:', e && e.message); }
   }
+  try { sweepCatchTickets(t); }
+  catch (e) { console.error('[erro] catch sweeper:', e && e.message); }
 }, 250);
 tickTimer.unref();
 const pingTimer = setInterval(() => {
@@ -6786,6 +7852,9 @@ if (require.main === module) {
 module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS,
                    PROTOCOL, CAPS, CAT, accounts, guilds, actSummary, sanitizeProfile,
                    verifyLedgerChain, dailySiteId, sitePos, profileFingerprint,
+                   migrationEvidence, classifyMigration, nearDuplicateMigration,
+                   catchTickets, activeTicketByAccount, analyzeCatchSamples,
+                   publicCatchSession, ticketView, sweepCatchTickets,
                    coinsCapForLevel, replayCatchSession, makeCatchSession,
                    ghostBagScheduleAt, isFilteredText, sanitizeTradeItems,
                    creatureScheduleAt, creatureSnapshot, coopMechPos, COOP_SITES, CREATURE_DEFS,

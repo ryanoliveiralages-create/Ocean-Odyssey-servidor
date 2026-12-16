@@ -17,7 +17,7 @@ services:
       # Em produção, exija Origin no handshake WebSocket.
       - key: OO_REQUIRE_ORIGIN
         value: "1"
-      # v18.1 persistência schema 2 (contas/perfis/ledger/guildas + backups
+      # v18.1.1 persistência schema 2 (classe/quarentena de migração inclusive) (contas/perfis/ledger/guildas + backups
       # rotativos + lock de instância única): no plano free o disco é
       # EFÊMERO e o snapshot (./oo-state.json) SOME em deploy/restart —
       # contas e perfis se perdem. Opções: (1) disco persistente (plano

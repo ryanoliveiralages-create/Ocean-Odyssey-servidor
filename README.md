@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v18.1.0)
+# Ocean Odyssey — Servidor Multiplayer (v18.1.1)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -24,6 +24,16 @@ autoritativa** (o servidor manda o roteiro do minigame, o cliente transmite
 a barra e o servidor replaya p/ decidir captura/fuga/perfect), troca
 **só** entre perfis autoritativos e **restore externo** do snapshot no
 boot + lock de instância única.
+
+Na **v18.1.1** (correção): migração em **três classes**
+(`native-verified` / `migrated-evidence` / `migrated-unverified`) com
+quarentena completa (`heldCoins`/`heldItems`/`heldUnlocks`), revalidação
+proporcional e rankings competitivos sem não-verificados; pesca com
+**estados de ticket**, agenda revelada **em janela** (sem seed/agenda
+inteira), **desafio dinâmico** ecoado nas amostras, `catch-cancel`/
+`catch-status` e line-break pré-determinado sem duração mínima
+incompatível. Protocolo exato na §8.4 — **cliente e servidor precisam
+atualizar juntos**.
 
 - **Node.js ≥ 18, zero dependências** (só biblioteca padrão: `http` + `crypto`).
   O WebSocket (RFC 6455) é implementado no próprio `server.js`.
@@ -51,7 +61,7 @@ npm start
 Saída esperada:
 
 ```
-[ocean-odyssey] servidor v18.1.0 ouvindo em 0.0.0.0:8080 (health: GET /)
+[ocean-odyssey] servidor v18.1.1 ouvindo em 0.0.0.0:8080 (health: GET /)
 ```
 
 Confira no navegador: `http://localhost:8080/` → deve mostrar algo como
@@ -227,6 +237,10 @@ Todas opcionais — sem nenhuma, valem os números do jogo. Veja `.env.example`.
 | `OO_AUTH_REGISTER_PER_HOUR` / `OO_AUTH_RECOVER_PER_HOUR` / `OO_AUTH_HELLO_PER_HOUR` | `30` / `10` / `120` | Limites de auth por IP. |
 | `OO_ECON_PER_MINUTE` / `OO_TICKET_PER_MINUTE` | `120` / `30` | Limites de economia/tickets por conta. |
 | `OO_TICKET_TTL_SEC` | `120` | Validade do ticket de captura. |
+| `OO_CATCH_SCHEDULE_WINDOW_MS` | `3500` | v18.1.1: lookahead da agenda de pesca revelada ao cliente (janela). |
+| `OO_CATCH_CHALLENGE_EVERY_MS` / `OO_CATCH_CHALLENGE_ECHO_MS` | `2000` / `3000` | v18.1.1: intervalo dos checkpoints de desafio e prazo p/ ecoar o `challengeId`. |
+| `OO_LINEBREAK_MIN_MS` | `300` | v18.1.1: mínimo anti-spam p/ reivindicar line-break pré-determinado (sem stream). |
+| `OO_TICKET_KEEP_SEC` | `600` | v18.1.1: retenção de ticket terminal p/ `catch-status`/cancel idempotentes. |
 | `OO_TOURNAMENT_SEC` / `OO_MISSIONS_WINDOW_SEC` / `OO_EVENT_METER_SEC` | `600` / `21600` / `7200` | Janelas de torneio/missões/medidor. |
 | `OO_BOSS_MIN_PLAYERS` / `OO_BOSS_FIGHT_SEC` / `OO_BOSS_SHOT_COOLDOWN_MS` / `OO_BOSS_COOLDOWN_SEC` | `2` / `300` / `700` / `900` | Chefe cooperativo. |
 | `OO_GROUP_EXP_SEC` / `OO_GROUP_EXP_COOLDOWN_SEC` | `1800` / `21600` | Expedição em grupo. |
@@ -370,8 +384,8 @@ milissegundos**.
 | `whirlpool-test` / `test-event` | — | Botão de teste: recusado (`test-event-disabled`) salvo `OO_ALLOW_TEST_EVENTS=1`. |
 | `event` | `kind`, `eid`, `...dados` | Ver abaixo. Teto 30/5s, deduplicado por (`pid`, `eid`). |
 | `aurora-totem` | — | Pede Aurora; o servidor valida a noite. |
-| `profile-import` / `profile-create-native` | `opId`, `slotId`, `profile?` | Migração única com relatório / perfil nativo inicial (ver §8.3). |
-| `catch-ticket` / `catch-progress` / `catch-claim` | ver §8.3 | Sessão de pesca autoritativa com replay. |
+| `profile-import` / `profile-create-native` / `profile-revalidate` | `opId`, `slotId`, `profile?` | Migração única c/ classe+quarentena / perfil nativo / revalidação proporcional (ver §8.3/§8.4). |
+| `catch-ticket` / `catch-progress` / `catch-claim` / `catch-cancel` / `catch-status` | ver §8.4 | Sessão de pesca autoritativa c/ estados, janela, desafio e replay. |
 | `econ` / `act` / `guild` | `opId`, `kind`, `payload?` | Economia/atividades/guildas autoritativas (conta+perfil). |
 | `leave` | — | Saída definitiva (sem grace) e fecha a conexão. |
 | `ping` | `ts` | Responde `pong` com o mesmo `ts` + `serverTs`. |
@@ -794,10 +808,118 @@ servidor, restaure um `.bakN`/snapshot externo válido como `OO_STATE_FILE`
 (ou aponte o restore p/ ele) e suba de novo; confira `persistence` no
 health (`restoredFrom`, `externalRestore`, `generation`, `econLocked`).
 
+### 8.4 v18.1.1 — classes de migração, quarentena, estados de ticket, janela/desafio
+
+**Três classes** (`profile.migration.class`, também `class` +
+`competitiveEligible` nas respostas de import/criação/revalidação e nos
+rankings; `origin` continua `native|migrated` p/ compatibilidade):
+
+| Classe | Quem | Nível/caps | Rankings |
+|---|---|---|---|
+| `native-verified` | criado no servidor (`profile-create-native`) | progressão do servidor, sem caps de migração | geral + nativo |
+| `migrated-evidence` | importado com evidência coerente | plausível `1+2√evidência+5`; caps da §8.3 | geral (selo migrado), fora do nativo |
+| `migrated-unverified` | sem evidência, evidência fraca ou incoerente | nível **limitado ao plausível proporcional** (sem evidência: teto 6 — nunca nv100), moedas/bolsa pela metade do teto, pilhas ≤99, totem ≤5, mapas ≤5, bolsa ≤100 | **fora** do geral/pódio/temporada/prêmios; só `unverifiedRanking` |
+
+Evidência = `max(totalCaught coerente, soma do bestiário) + 40×quests +
+120×chefes + 25×descobertas + 10×conquistas (teto 20)`. Coerência
+conferida: nível×XP, stats×bestiário (soma vs total, espécies vs total,
+perfect/vertigo ≤ total), quests/chefes/descobertas vs nível/região.
+Save declarando `origin:'native'` na importação é ignorado (importação é
+sempre migrada). **Caps derivam da evidência, não do fingerprint** —
+editar 1 moeda muda o hash mas não a classe/teto; além do fingerprint
+exato, **near-duplicate forte** em outra conta/slot (≥3 uids de peixe em
+comum cobrindo ≥80% da bolsa menor, ou bestiário ≥15 espécies com
+Jaccard ≥0,9 + nível/total próximos) também é `migration-reused`.
+
+**Quarentena (nada some, nada é usável):** excesso vai p/ `heldCoins`,
+`heldItems:{fish,materials,baits,potions,auroraTotems,treasureMaps}` e
+`heldUnlocks:{rods,boats,companions,lanterns,regions,quests,bosses,
+discoveries,mysteries,achievements,vertigoMapOwned,coldSuitOwned,
+craftedUpgrades,openedChests}` — fora de bolsa/equipamento/economia/
+troca/ticket até liberar. `migration:{status,class,competitiveEligible,
+fingerprint,importedAt,report,heldCoins,evidence,original,revalidations}`
+guarda evidência, resumo do save original e o relatório completo; toda
+decisão vai p/ auditoria + ledger.
+
+**Revalidação:** `{t:'profile-revalidate', opId, slotId, profile}` —
+reenvie um save **com evidência** (ex.: o completo, depois de importar um
+antigo sem stats). Só libera o que já estava em quarentena/original,
+**proporcional** ao nível plausível da nova evidência (nível nunca acima
+do original importado; item novo do save reenviado não entra); pode subir
+`migrated-unverified → migrated-evidence` e restaurar elegibilidade.
+Resposta `profile-revalidate-result{ok,class,competitiveEligible,
+evidence,reasons,released:{coins,fish,items,unlocks,levelFrom,levelTo},
+migration,rev,profile}`. Idempotente por `opId`; repetir sem nada a
+liberar devolve `released` zerado, sem duplicar.
+
+**Estados do ticket** (`state` em **todas** as respostas de pesca,
+inclusive erros, com `resume:{nextSeq,lastSeq,samples,lastElapsedMs,
+expiresAt,sessionExpiresAt,serverElapsedMs,canCancel}`):
+`created → streaming → incomplete ⇄ streaming → claim_pending →
+completed | cancelled | expired`. `catch-incomplete` mantém o ticket
+ativo em `incomplete` (continue o stream e finalize de novo). Segunda
+captura simultânea na mesma conta = `ticket-active` com `activeTicket`
+(estado/resume da ativa). Desconexão **não** cancela: o ticket fica
+retomável até expirar; o sweeper expira (`expired`), limpa a conta e
+apaga terminais após `OO_TICKET_KEEP_SEC`. Incompleto desconectado há
+>30s sem progresso é cancelado quando um ticket novo é pedido.
+
+**Janela + desafio (protocolo do cliente v18.1.1):**
+`catch-ticket-result{ok,ticketId,state:'created',rarity,shape,lineBreak,
+expiresAt,session,resume,region}` onde `session` **não** traz mais
+`seed` nem a agenda inteira: `schedule` só até `elapsed+3500ms`,
+`scheduleWindow:{fromMs,toMs,lookaheadMs,complete}` e
+`challenge:{id,atMs,echoByElapsedMs}`. Conforme o tempo avança o
+servidor empurra `{t:'catch-session-window',ticketId,state,resume,
+window:{fromMs,toMs,lookaheadMs,complete,schedule:[entradas novas],
+challenge}}` — o cliente **mescla** as entradas por `atMs` na agenda
+local. Amostras `{t:'catch-progress',ticketId,seq,elapsedMs,barPos,
+challengeId}` a cada ~100ms: `seq` estrito (duplicado/fora de ordem =
+`seq-not-monotonic` c/ `detailKind`; pulo = `seq-gap`; **amostra recusada
+não consome seq** — reenvie a partir de `resume.nextSeq`), ecoando o
+`challengeId` mais recente recebido. Checkpoint a cada 2s de sessão,
+eco válido até `echoByElapsedMs+1500ms`; sem eco = claim volta
+`catch-incomplete/challenge-missing`. Pausa longa (gap >700ms entre
+amostras) = `catch-incomplete/stream-gap` (saída limpa: `catch-cancel`);
+atraso de rede em rajada dentro da folga de 8s é aceito. Outcome/
+perfect do cliente continuam ignorados/auditados; padrões fracos
+(intervalos perfeitamente regulares, chegada em rajada, jitter da
+barra) viram flag de auditoria em `replay.antiCheat`, sem punição
+sozinhos (o cliente real amostra regular e a rede entrega em rajada).
+
+**Line-break corrigido:** peso acima da vara é pré-determinado no
+sorteio do servidor; o claim é aceito **sem stream e sem
+`minDurationMs`** (só `OO_LINEBREAK_MIN_MS` anti-spam; cedo demais =
+`catch-incomplete/line-break-too-early` c/ `retryAfterMs`, retry vale).
+Resultado forçado `line-break`, nunca captura; isca não consome,
+durabilidade −1.
+
+**Cancel/status:** `{t:'catch-cancel',opId,ticketId}` →
+`catch-cancel-result{ok,state:'cancelled',alreadyCancelled,resume}` —
+sem recompensa, isca/durabilidade intactas, idempotente (repetir devolve
+o mesmo; `completed/expired` não mudam). `{t:'catch-status',opId,
+ticketId?}` → `catch-status-result{ok,active,ticketId,state,outcome,
+rarity,lineBreak,expiresAt,resume,session?}` — sem `ticketId` devolve o
+ativo da conta (ou `state:null`); ativo volta com a janela/desafio
+atuais p/ retomar após reconectar (checkpoints vencidos durante a queda
+são perdoados; ecoe o desafio atual). Ticket de outra conta/slot =
+`ticket-invalid` com `state:'unknown'` (sem vazar estado alheio).
+Tickets são **em memória**: restart do servidor perde o ticket em
+andamento (`catch-status` = `ticket-invalid`; peça outro) — perfil/
+quarentena/classe persistem no snapshot schema 2.
+
+**Limite honesto (bot):** janela+desafio impedem pré-computar o
+minigame offline e provam um cliente vivo recebendo o roteiro em tempo
+real, mas um bot rodando o cliente de verdade (ou lendo a janela e
+simulando input dentro da física) continua indistinguível de habilidade
+— o servidor limita ritmo/recompensa e decide o resultado, não prova
+humanidade.
+
+
 ### Health check
 
 `GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
-"version":"18.1.0","protocol":18,"caps":[...],"rooms":N,"players":M,`
+"version":"18.1.1","protocol":18,"caps":[...],"rooms":N,"players":M,`
 `"online":X,"reconnecting":Y,"connections":C,"accounts":A,"guilds":G,`
 `"econLocked":bool,"persistence":{"enabled":true,"schema":2,"generation":N,`
 `"econLocked":bool,"accounts":A,"guilds":G,"lastSaveAt":epochMs|null,`
@@ -821,11 +943,12 @@ estados. `persistence` nunca expõe caminho nem conteúdo do snapshot.
   `auth-revoke`/recuperação. Jogador legado segue só com token de sessão:
   quem reivindica um `pid` primeiro (servidor sem estado) fica dono dele.
 - **Captura autoritativa com replay, barra ainda é do cliente.** Espécie/
-  mutação/kg/valor/extras, roteiro do minigame e a decisão
-  captura/fuga/perfect são do servidor; a posição da barra é transmitida
-  pelo cliente e validada por plausibilidade (velocidade/relógio/stream) —
-  um cliente modificado que jogue perfeitamente dentro das regras físicas
-  é indistinguível de habilidade. Posição no mundo continua declarada com
+  mutação/kg/valor/extras, roteiro do minigame (revelado em janela, com
+  desafio ecoado — §8.4) e a decisão captura/fuga/perfect são do
+  servidor; a posição da barra é transmitida pelo cliente e validada por
+  plausibilidade (seq/velocidade/relógio/desafio/stream) — um bot com o
+  cliente de verdade jogando dentro das regras físicas é indistinguível
+  de habilidade. Posição no mundo continua declarada com
   clamp/anti-salto. Legado continua declarando a captura (validada contra
   as 218 espécies, sem cunhar nada).
 - **Troca só autoritativa prova posse.** Sem conta+perfil dos dois lados
