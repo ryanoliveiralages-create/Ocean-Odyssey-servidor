@@ -346,11 +346,13 @@ async function main() {
     const goalSync = await B.waitFor(m => m.t === 'event' && m.kind === 'goal-state' && m.from === 'server' && m.goal.catches === 2, 5000, 'goal-sync');
     check('goal-sync-req responde snapshot da meta', goalSync.goal.parts[0].c === 2);
 
-    // --- trade direcionado
+    // --- trade legado (sem perfil) desligado na v18.1
     A.send({ t: 'event', kind: 'trade-req', eid: 'trade-1', to: 'sessao-b', tid: 't1' });
-    const tradeB = await B.waitFor(m => m.t === 'event' && m.kind === 'trade-req', 5000, 'trade em B');
-    check('trade-req entregue pelo sessionId, to/tid preservados',
-      tradeB.from === 'jogador-a' && tradeB.to === 'sessao-b' && tradeB.tid === 't1');
+    const tradeErr = await A.waitFor(m => m.t === 'error' &&
+      m.code === 'trade-requires-profile', 5000, 'trade legado recusado');
+    await sleep(200);
+    check('v18.1 trade-req legado recusado (trade-requires-profile), nada entregue',
+      !!tradeErr && B.count(m => m.t === 'event' && m.kind === 'trade-req') === 0);
 
     // --- mundo igual p/ os dois + evento forçado + redemoinho
     const worldEvA = await A.waitFor(m => m.t === 'world' && m.ev && m.goal && m.goal.catches === 2, 8000, 'world com evento em A');
@@ -497,9 +499,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.0.0',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.1.0',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.0.0', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.1.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -808,8 +810,30 @@ async function main() {
       check('Serpente recusada não contou nem retransmitiu (meta=1, só o normal)',
         !!goal4 && B4.count(m => m.t === 'event' && m.kind === 'catch') === 1);
 
-      // --- troca feliz completa (escrow)
+      // --- troca feliz completa (v18.1: só autoritativa, com conta+perfil)
       const ev4 = (c, kind, eid, extra) => c.send({ t: 'event', kind, eid, ...(extra || {}) });
+      for (const [c, pid, prof] of [
+        [A4, 'jogador-a4', { coins: 10000, level: 30, xp: 0,
+          stats: { totalCaught: 500 },
+          fishBag: [{ uid: 'fish-uid-1', fishId: 'evento_cardume',
+            name: 'Peixe-Rei do Cardume', rarity: 'Lendario', mutation: 'dourado',
+            weight: 12.34, value: 5000, region: 'porto' }],
+          materials: { escama_cristalina: 5 }, baits: { minhoca: 5 },
+          ownedRods: ['improvisada'], equippedRod: 'improvisada',
+          ownedBoats: ['jangada'], equippedBoat: 'jangada' }],
+        [B4, 'jogador-b4', { coins: 9000, level: 30, xp: 0,
+          stats: { totalCaught: 501 }, fishBag: [], materials: {},
+          baits: { minhoca: 5 }, potions: { luck_1: 5 },
+          ownedRods: ['improvisada'], equippedRod: 'improvisada',
+          ownedBoats: ['jangada'], equippedBoat: 'jangada' }],
+      ]) {
+        c.send({ t: 'auth-register', opId: 'reg-' + pid });
+        await c.waitFor(m => m.t === 'auth-ok', 5000, 'reg ' + pid);
+        c.send({ t: 'profile-import', opId: 'imp-' + pid, slotId: 'slot1', profile: prof });
+        const imp = await c.waitFor(m => m.t === 'profile-import-result' && m.ok,
+          5000, 'imp ' + pid);
+        if (!imp.ok) throw new Error('import A4/B4 falhou: ' + JSON.stringify(imp));
+      }
       ev4(A4, 'trade-req', 'tr1-req', { to: 'sessao-b4', tid: 'troca-1' });
       await B4.waitFor(m => m.t === 'event' && m.kind === 'trade-req' && m.tid === 'troca-1',
         5000, 'trade-req B4');
@@ -828,30 +852,30 @@ async function main() {
         m.tid === 'troca-1' && m.version === 1, 5000, 'trade-state v1');
       check('oferta guardada no servidor, label do peixe regenerado dos dados',
         ts1.offers['jogador-a4'].length === 2 &&
-        ts1.offers['jogador-a4'][0].label === 'Dourada Peixe-Rei do Cardume 12.3kg' &&
+        ts1.offers['jogador-a4'][0].label === 'Dourado Peixe-Rei do Cardume 12.34kg' &&
         ts1.offers['jogador-a4'][1].qty === 5);
       ev4(B4, 'trade-offer', 'tr1-off-b', { to: 'sessao-a4', tid: 'troca-1', items: [
-        { kind: 'potion', id: 'pocao_sorte', qty: 2, label: 'Poção de Sorte' } ] });
-      await A4.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
+        { kind: 'potion', id: 'luck_1', qty: 2, label: 'Poção de Sorte' } ] });
+      const ts2 = await A4.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
         m.tid === 'troca-1' && m.version === 2, 5000, 'trade-state v2');
-      ev4(A4, 'trade-confirm', 'tr1-conf-a', { to: 'sessao-b4', tid: 'troca-1', version: 2 });
+      ev4(A4, 'trade-confirm', 'tr1-conf-a', { to: 'sessao-b4', tid: 'troca-1', version: 2, offerHash: ts2.offerHash });
       const tsConf = await B4.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
         m.tid === 'troca-1' && m.version === 2 && m.confirmed['jogador-a4'] === true,
         5000, 'confirm A');
       check('confirm de um lado aparece no trade-state', !!tsConf);
       // mudar a oferta invalida as confirmações
       ev4(B4, 'trade-offer', 'tr1-off-b2', { to: 'sessao-a4', tid: 'troca-1', items: [
-        { kind: 'potion', id: 'pocao_sorte', qty: 3, label: 'Poção de Sorte' } ] });
+        { kind: 'potion', id: 'luck_1', qty: 3, label: 'Poção de Sorte' } ] });
       const ts3 = await A4.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
         m.tid === 'troca-1' && m.version === 3, 5000, 'trade-state v3');
       check('mudar oferta zera confirmações dos dois (v3)',
         ts3.confirmed['jogador-a4'] === false && ts3.confirmed['jogador-b4'] === false);
-      ev4(A4, 'trade-confirm', 'tr1-conf-stale', { to: 'sessao-b4', tid: 'troca-1', version: 2 });
+      ev4(A4, 'trade-confirm', 'tr1-conf-stale', { to: 'sessao-b4', tid: 'troca-1', version: 2, offerHash: ts3.offerHash });
       const verErr = await A4.waitFor(m => m.t === 'error' &&
         m.code === 'trade-version-mismatch', 5000, 'version mismatch');
       check('confirm de versão velha recusado', !!verErr);
-      ev4(A4, 'trade-confirm', 'tr1-conf-a3', { to: 'sessao-b4', tid: 'troca-1', version: 3 });
-      ev4(B4, 'trade-confirm', 'tr1-conf-b3', { to: 'sessao-a4', tid: 'troca-1', version: 3 });
+      ev4(A4, 'trade-confirm', 'tr1-conf-a3', { to: 'sessao-b4', tid: 'troca-1', version: 3, offerHash: ts3.offerHash });
+      ev4(B4, 'trade-confirm', 'tr1-conf-b3', { to: 'sessao-a4', tid: 'troca-1', version: 3, offerHash: ts3.offerHash });
       const commitA = await A4.waitFor(m => m.t === 'event' && m.kind === 'trade-commit' &&
         m.tid === 'troca-1', 5000, 'commit A');
       const commitB = await B4.waitFor(m => m.t === 'event' && m.kind === 'trade-commit' &&
@@ -861,7 +885,7 @@ async function main() {
         commitA.give.length === 2 && commitA.get.length === 1 && commitA.get[0].qty === 3 &&
         commitB.give.length === 1 && commitB.get.length === 2 &&
         commitB.get[0].uid === 'fish-uid-1');
-      ev4(A4, 'trade-confirm', 'tr1-conf-dup', { to: 'sessao-b4', tid: 'troca-1', version: 3 });
+      ev4(A4, 'trade-confirm', 'tr1-conf-dup', { to: 'sessao-b4', tid: 'troca-1', version: 3, offerHash: ts3.offerHash });
       await sleep(400);
       const commitsA = A4.messages.filter(m => m.t === 'event' &&
         m.kind === 'trade-commit' && m.tid === 'troca-1');
@@ -985,7 +1009,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.0.0 no health', health7.version === '18.0.0');
+      check('servidor v18.1.0 no health', health7.version === '18.1.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1079,7 +1103,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.0.0' && health8.persistence.enabled === true &&
+        health8.version === '18.1.0' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1149,8 +1173,27 @@ async function main() {
         m.goal.catches === 3, 5000, 'goal=3');
       check('captura válida após o intervalo conta (meta=3)', true);
 
-      // troca completa (commit precisa sobreviver ao restart)
+      // troca completa autoritativa (commit precisa sobreviver ao restart)
       const ev8 = (c, kind, eid, extra) => c.send({ t: 'event', kind, eid, ...(extra || {}) });
+      for (const [c, pid, prof] of [
+        [A8, 'jogador-p8', { coins: 1111, level: 30, xp: 0,
+          stats: { totalCaught: 500 },
+          fishBag: [{ uid: 'fish-uid-8', fishId: 'fish_3', name: 'Sardinha Azul',
+            rarity: 'Comum', mutation: 'none', weight: 1.2, value: 40, region: 'porto' }],
+          materials: { escama_cristalina: 2 }, baits: { minhoca: 5 },
+          ownedRods: ['improvisada'], equippedRod: 'improvisada',
+          ownedBoats: ['jangada'], equippedBoat: 'jangada' }],
+        [B8, 'jogador-q8', { coins: 2222, level: 30, xp: 0,
+          stats: { totalCaught: 502 }, fishBag: [], materials: { perola: 5 },
+          baits: { minhoca: 5 }, potions: { luck_1: 2 },
+          ownedRods: ['improvisada'], equippedRod: 'improvisada',
+          ownedBoats: ['jangada'], equippedBoat: 'jangada' }],
+      ]) {
+        c.send({ t: 'auth-register', opId: 'reg-' + pid });
+        await c.waitFor(m => m.t === 'auth-ok', 5000, 'reg ' + pid);
+        c.send({ t: 'profile-import', opId: 'imp-' + pid, slotId: 'slot1', profile: prof });
+        await c.waitFor(m => m.t === 'profile-import-result' && m.ok, 5000, 'imp ' + pid);
+      }
       ev8(A8, 'trade-req', 'tr8-req', { to: 'sessao-q8', tid: 'troca-persist' });
       await B8.waitFor(m => m.t === 'event' && m.kind === 'trade-req', 5000, 'trade-req 8');
       ev8(B8, 'trade-accept', 'tr8-acc', { to: 'sessao-p8', tid: 'troca-persist' });
@@ -1171,11 +1214,11 @@ async function main() {
         5000, 'qty peixe recusado');
       check('troca: peixe (não empilhável) com qty=2 recusado', !!qtyErr);
       ev8(B8, 'trade-offer', 'tr8-off-b', { to: 'sessao-p8', tid: 'troca-persist',
-        items: [{ kind: 'potion', id: 'pocao_sorte', qty: 1, label: 'Poção' }] });
-      await A8.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
+        items: [{ kind: 'potion', id: 'luck_1', qty: 1, label: 'Poção' }] });
+      const ts8 = await A8.waitFor(m => m.t === 'event' && m.kind === 'trade-state' &&
         m.version === 2, 5000, 'trade-state 8 v2');
-      ev8(A8, 'trade-confirm', 'tr8-conf-a', { to: 'sessao-q8', tid: 'troca-persist', version: 2 });
-      ev8(B8, 'trade-confirm', 'tr8-conf-b', { to: 'sessao-p8', tid: 'troca-persist', version: 2 });
+      ev8(A8, 'trade-confirm', 'tr8-conf-a', { to: 'sessao-q8', tid: 'troca-persist', version: 2, offerHash: ts8.offerHash });
+      ev8(B8, 'trade-confirm', 'tr8-conf-b', { to: 'sessao-p8', tid: 'troca-persist', version: 2, offerHash: ts8.offerHash });
       const commit8 = await A8.waitFor(m => m.t === 'event' &&
         m.kind === 'trade-commit' && m.tid === 'troca-persist', 5000, 'commit 8');
       commitId8 = commit8.commitId;
@@ -1394,7 +1437,8 @@ async function main() {
         OO_AUTH_REGISTER_PER_HOUR: '1000', OO_TOURNAMENT_SEC: '8',
         OO_MISSIONS_TARGET_DIV: '100', OO_BOSS_SHOT_COOLDOWN_MS: '0',
         OO_BOSS_DAMAGE_MULT: '200', OO_EXPEDITION_SEC: '1',
-        OO_EXPEDITION_COOLDOWN_SEC: '2', OO_TICKET_TTL_SEC: '120' };
+        OO_EXPEDITION_COOLDOWN_SEC: '2', OO_TICKET_TTL_SEC: '120',
+        OO_CATCH_SESSION_RATE_MULT: '6' }; // só teste: sessão rápida
       let opSeq = 0;
       const op = () => 'op-' + (++opSeq) + '-' + Math.random().toString(36).slice(2, 8);
       const baseProfile = (extra) => ({
@@ -1421,7 +1465,7 @@ async function main() {
         quests: { q1: { prog: 3, done: false } }, defeatedBosses: {},
         rebirth: { discoveries: ['disc_vulcanica', 'disc_atlantida'],
           mysteriesDone: [], creaturesSeen: [], knowledge: 0 },
-        stats: { totalCaught: 10 }, achievements: [], titles: ['novato'],
+        stats: { totalCaught: 3000 }, achievements: [], titles: ['novato'],
         equippedBait: 'minhoca', ...(extra || {}),
       });
       const hello18 = (pid, name, extra) => ({ t: 'hello', protocol: 18,
@@ -1450,12 +1494,59 @@ async function main() {
         const auth = await client.waitFor(m => m.t === 'auth-ok' && m.opId === regOp,
           6000, 'auth-register ' + pid);
         const impOp = op();
+        const rawProfile = baseProfile(profileExtra);
+        // save distinto por conta (fingerprint v18.1 é do conteúdo)
+        rawProfile.stats = { totalCaught: 3000 +
+          [...pid].reduce((a, ch) => a + ch.charCodeAt(0), 0) };
         client.send({ t: 'profile-import', opId: impOp, slotId: 'slot1',
-          fingerprint: 'fp-' + pid + '-0123456789abcdef',
-          profile: baseProfile(profileExtra) });
+          profile: rawProfile });
         const imported = await client.waitFor(
           m => m.t === 'profile-import-result' && m.opId === impOp, 6000, 'import ' + pid);
-        return { client, welcome, auth, imported, pid, name, seq: { n: 0 } };
+        return { client, welcome, auth, imported, rawProfile, pid, name, seq: { n: 0 } };
+      };
+      // v18.1: joga a sessão transmitindo catch-progress e simulando a
+      // mesma física do replay (mola/alvos/cortes) p/ saber quando claimar
+      const streamSession = async (client, ticket, mode) => {
+        const s = ticket.session;
+        const st = ticket._st || (ticket._st = { t0: Date.now(), seq: 0,
+          fishPos: s.initialFishPos, fishVel: 0, progress: s.initialProgress,
+          barPos: 0.5, stunUntil: -1, cuts: new Set(), lastElapsed: 0 });
+        const t0 = st.t0;
+        let seq = st.seq, fishPos = st.fishPos, fishVel = st.fishVel;
+        let progress = st.progress, barPos = st.barPos, stunUntil = st.stunUntil;
+        const cuts = st.cuts;
+        for (;;) {
+          const elapsed = Date.now() - t0;
+          let idx = 0;
+          while (idx < s.schedule.length - 1 && s.schedule[idx + 1].atMs <= elapsed) idx++;
+          const entry = s.schedule[idx];
+          if (entry.cut && !cuts.has(idx) && elapsed >= entry.atMs) {
+            cuts.add(idx); progress = Math.min(1, progress + 0.06);
+            fishVel = 0; stunUntil = elapsed + 350;
+          }
+          if (elapsed >= stunUntil) {
+            const dt = 0.04;
+            const acc = s.springK * (entry.target - fishPos) - s.damping * fishVel;
+            fishVel = Math.max(-s.maxVel, Math.min(s.maxVel, fishVel + acc * dt));
+            fishPos = Math.max(0, Math.min(1, fishPos + fishVel * dt));
+          }
+          const want = mode === 'escape' && elapsed > 250
+            ? (fishPos > 0.5 ? 0 : 1) : fishPos;
+          const maxStep = 3.0 * 0.04;
+          barPos += Math.max(-maxStep, Math.min(maxStep, want - barPos));
+          const inZone = Math.abs(barPos - fishPos) <= s.barWidth / 2;
+          progress += (inZone ? s.progRate : -s.decayRate) * 0.04;
+          progress = Math.max(0, Math.min(1, progress));
+          client.send({ t: 'catch-progress', ticketId: ticket.ticketId,
+            seq: ++seq, elapsedMs: elapsed, barPos });
+          if (mode === 'escape' && progress <= 0 && elapsed > 400) break;
+          if (mode !== 'escape' && progress >= 1 &&
+              elapsed >= s.minDurationMs + 180) break;
+          if (ticket.lineBreak && elapsed >= s.minDurationMs + 80) break;
+          if (elapsed > 20000) break;
+          await sleep(40);
+        }
+        Object.assign(st, { seq, fishPos, fishVel, progress, barPos, stunUntil });
       };
       const doCatch = async (acct, bobber) => {
         const tOp = op();
@@ -1465,19 +1556,24 @@ async function main() {
         const ticket = await acct.client.waitFor(
           m => m.t === 'catch-ticket-result' && m.opId === tOp, 6000, 'catch-ticket');
         if (!ticket.ok) return { ticket, claim: null };
-        const cOp = op();
-        acct.client.send({ t: 'catch-claim', opId: cOp, ticketId: ticket.ticketId,
-          perfect: false, outcome: ticket.lineBreak ? 'line-break' : 'caught' });
-        const claim = await acct.client.waitFor(
-          m => m.t === 'catch-result' && m.opId === cOp, 6000, 'catch-claim');
+        let claim = null;
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await streamSession(acct.client, ticket, 'catch');
+          const cOp = op();
+          acct.client.send({ t: 'catch-claim', opId: cOp, ticketId: ticket.ticketId });
+          claim = await acct.client.waitFor(
+            m => m.t === 'catch-result' && m.opId === cOp, 6000, 'catch-claim');
+          if (claim.ok || claim.error !== 'catch-incomplete') break;
+          if (ticket._st) ticket._st.progress = 0.5; // continua jogando
+        }
         return { ticket, claim };
       };
 
       let server18 = spawnSrv(PORT18, env18);
       try {
         const health18 = await waitHealth(PORT18);
-        check('v18 health: versão 18.0.0 + protocol/caps/econLocked=false',
-          health18.version === '18.0.0' && health18.protocol === 18 &&
+        check('v18 health: versão 18.1.0 + protocol/caps/econLocked=false',
+          health18.version === '18.1.0' && health18.protocol === 18 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
@@ -1509,11 +1605,11 @@ async function main() {
         const cloneOp = op();
         // Beto já importou; usa slot2 com o fingerprint da Alice = clone
         B.client.send({ t: 'profile-import', opId: cloneOp, slotId: 'slot2',
-          fingerprint: 'fp-v18-alice-0123456789abcdef', profile: baseProfile() });
+          profile: A.rawProfile });
         const clone = await B.client.waitFor(
           m => m.t === 'profile-import-result' && m.opId === cloneOp, 6000, 'clone');
-        check('v18 fingerprint clone recusado (anti-clone)', clone.ok === false &&
-          clone.error === 'fingerprint-clone');
+        check('v18.1 mesmo save em outra conta recusado (migration-reused)',
+          clone.ok === false && clone.error === 'migration-reused');
         await sleep(200);
 
         // --- economia: preço do servidor, replay, seq velho
@@ -1700,20 +1796,29 @@ async function main() {
           m => m.t === 'catch-ticket-result' && m.opId === t2Op, 6000, 'ticket ativo 2');
         check('v18 1 ticket ativo por conta', t1.ok && t2.ok === false &&
           t2.error === 'ticket-active');
-        const escOp = op();
-        A.client.send({ t: 'catch-claim', opId: escOp, ticketId: t1.ticketId,
-          outcome: 'escaped' });
-        const escaped = await A.client.waitFor(
-          m => m.t === 'catch-result' && m.opId === escOp, 6000, 'fuga');
+        let escaped = null;
+        for (let i = 0; i < 4; i++) {
+          await streamSession(A.client, t1, 'escape');
+          const escOp = op();
+          A.client.send({ t: 'catch-claim', opId: escOp, ticketId: t1.ticketId });
+          escaped = await A.client.waitFor(
+            m => m.t === 'catch-result' && m.opId === escOp, 6000, 'fuga');
+          if (escaped.ok || escaped.error !== 'catch-incomplete') break;
+          if (t1._st) t1._st.progress = 0.9;
+        }
         check('v18 catch-claim fuga não cunha peixe', escaped.ok &&
           (escaped.outcome === 'escaped' || escaped.outcome === 'line-break') &&
-          escaped.fish === null);
+          escaped.fish === null, JSON.stringify(escaped));
 
         // --- torneio/missões/medidor via capturas validadas (Aurora ativa)
-        let meterTierClaim = null, missionDone = false;
+        let meterTierClaim = null, missionDone = false, tournamentScored = false;
         for (let i = 0; i < 25 && (!meterTierClaim || !missionDone); i++) {
           const c = await doCatch(A);
-          if (!c.claim || !c.claim.ok) break;
+          if (!c.claim || !c.claim.ok) {
+            console.log('  [debug] doCatch falhou:', JSON.stringify(c.ticket),
+              JSON.stringify(c.claim));
+            break;
+          }
           const syncOp = op();
           A.client.send({ t: 'profile-sync', opId: syncOp });
           const sync = await A.client.waitFor(
@@ -1725,11 +1830,11 @@ async function main() {
           const actRes = await A.client.waitFor(
             m => m.t === 'act-result' && m.opId === actOp, 6000, 'act state');
           missionDone = actRes.act.missions.items.some(m => m.done) || missionDone;
-          if (i === 0) {
-            check('v18 torneio pontua captura validada (ranking no act)',
-              actRes.act.tournament.ranking.some(r => r.name === 'Alice' && r.points > 0));
-          }
+          tournamentScored = tournamentScored ||
+            actRes.act.tournament.ranking.some(r => r.name === 'Alice' && r.points > 0);
         }
+        check('v18 torneio pontua captura validada (ranking no act)',
+          tournamentScored === true);
         check('v18 medidor de evento/Aurora atinge tier e credita claim',
           !!meterTierClaim && meterTierClaim.credited === true);
         check('v18 missão colaborativa progride/completa com capturas validadas',
@@ -1750,13 +1855,24 @@ async function main() {
             m => m.t === 'world' && m.world === undefined && m.creature !== undefined,
             6000, 'world creature');
           if (worldNow.creature) {
-            sendState(A.client, A.pid, 'Alice', worldNow.creature.x,
-              worldNow.creature.y, A.seq);
-            await sleep(250);
-            const creatureClaim = await econ(A.client, 'claim',
-              { source: 'creature', id: worldNow.creature.id });
+            let creatureClaim = null;
+            for (let i = 0; i < 6; i++) {
+              A.client.send({ t: 'event', kind: 'world-sync-req',
+                eid: 'ws-criatura-' + i });
+              const w2 = await A.client.waitFor(
+                m => m.t === 'world' && m.creature !== undefined &&
+                  m.creature && m.creature.id === worldNow.creature.id,
+                6000, 'world creature retry');
+              sendState(A.client, A.pid, 'Alice', w2.creature.x, w2.creature.y, A.seq);
+              await sleep(150);
+              creatureClaim = await econ(A.client, 'claim',
+                { source: 'creature', id: worldNow.creature.id });
+              if (creatureClaim.ok) break;
+              await sleep(300);
+            }
             check('v18 claim criatura observada de perto credita',
-              creatureClaim.ok && creatureClaim.result.reward.coins === 3000);
+              creatureClaim.ok && creatureClaim.result.reward.coins === 3000,
+              JSON.stringify(creatureClaim));
             sendState(A.client, A.pid, 'Alice', 0, 100, A.seq);
             await sleep(250);
           } else {
@@ -1931,20 +2047,22 @@ async function main() {
           A.client.send({ t: 'profile-sync', opId: sOp });
           const syncAbort = await A.client.waitFor(
             m => m.t === 'profile-sync-result' && m.opId === sOp, 6000, 'sync abort');
-          const fishAbort = syncAbort.profile.fishBag.find(f => !f.fav);
+          const potionQty = syncAbort.profile.potions.luck_1 || 0;
           A.client.send({ t: 'event', kind: 'trade-offer', eid: 'tr-ab-3',
             to: B.pid, tid: tid2,
-            items: [{ kind: 'fish', id: fishAbort.fishId, uid: fishAbort.uid, qty: 1 }] });
+            items: [{ kind: 'potion', id: 'luck_1', qty: potionQty }] });
           await B.client.waitFor(m => m.kind === 'trade-state' && m.tid === tid2 &&
             m.offers[A.pid].length === 1, 6000, 'oferta abort');
+          const useHeld = await econ(A.client, 'use-potion', { id: 'luck_1' });
+          check('v18.1 hold: poção ofertada não usa durante a troca',
+            potionQty >= 1 && useHeld.ok === false);
           A.client.send({ t: 'event', kind: 'trade-cancel', eid: 'tr-ab-4',
             to: B.pid, tid: tid2 });
-          await B.client.waitFor(m => m.kind === 'trade-abort' && m.tid === tid2,
-            12000, 'trade abort');
-          const sellAfterAbort = await econ(A.client, 'sell-fish',
-            { uid: fishAbort.uid });
-          check('v18 abortar troca libera hold (peixe vende depois)',
-            sellAfterAbort.ok === true);
+          await B.client.waitFor(m => m.t === 'event' && m.kind === 'trade-abort' &&
+            m.tid === tid2, 12000, 'trade abort');
+          const useAfterAbort = await econ(A.client, 'use-potion', { id: 'luck_1' });
+          check('v18 abortar troca libera hold (poção usa depois)',
+            useAfterAbort.ok === true);
         }
 
         // --- chefe cooperativo
@@ -2215,8 +2333,8 @@ async function main() {
             await c.waitFor(m => m.t === 'auth-ok' && m.opId === rOp, 10000, 'reg ' + pid);
             const iOp = 'imp-' + pid;
             c.send({ t: 'profile-import', opId: iOp, slotId: 'slot1',
-              fingerprint: 'fp-' + pid + '-0123456789abcdef',
-              profile: baseProfile() });
+              profile: { ...baseProfile(), coins: 2000000 + n * 1000 + i,
+                stats: { totalCaught: 3000 + n * 100 + i } } });
             const imp = await c.waitFor(
               m => m.t === 'profile-import-result' && m.opId === iOp, 10000, 'imp ' + pid);
             const eOp = 'econ-' + pid;
@@ -2274,6 +2392,762 @@ async function main() {
         c.destroy();
       } finally { await killWait(serverExp); }
     }
+
+    // ================= v18.1 =================
+    console.log('\n— v18.1: origem/migração, sessão de pesca, trades, restore, anti-cheat —');
+    {
+      const fs181 = require('fs');
+      const os181 = require('os');
+      const http181 = require('http');
+      const dir181 = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-'));
+      let opSeq181 = 0;
+      const op181 = () => 'op181-' + (++opSeq181);
+      const env181 = extra => Object.assign({
+        OO_STATE_FILE: path.join(dir181, 'state.json'),
+        OO_CATCH_SESSION_RATE_MULT: '6',
+        OO_AUTH_REGISTER_PER_HOUR: '1000', OO_AUTH_HELLO_PER_HOUR: '1000',
+        OO_TICKET_PER_MINUTE: '500', OO_ECON_PER_MINUTE: '2000',
+        OO_CATCH_MIN_INTERVAL_MS: '0', OO_CATCH_MAX_PER_MINUTE: '500'
+      }, extra || {});
+      const prof181 = over => Object.assign({
+        coins: 5000, level: 30, xp: 0, ownedRods: ['madeira'],
+        equippedRod: 'madeira', baits: { minhoca: 50 }, potions: { luck_1: 3 },
+        fishBag: [], stats: { totalCaught: 600 }, bestiary: {}
+      }, over || {});
+      let clientSeq181 = 0;
+      const join181 = async (port, pid, room, extra) => {
+        const c = new WsClient(); await c.connect(port);
+        c.send(Object.assign({ t: 'hello', pid, room: room || 'sala181', name: pid,
+          sessionId: pid + '-s' }, extra || {}));
+        const w = await c.waitFor(m => m.t === 'welcome', 6000, 'welcome181');
+        c.send({ t: 'state', seq: 1, x: 0, y: 100, vertigo: 0, rod: 'madeira' });
+        await sleep(60);
+        return { client: c, pid, welcome: w };
+      };
+      const register181 = async (acct, port) => {
+        acct.client.send({ t: 'auth-register', opId: op181() });
+        const r = await acct.client.waitFor(m => m.t === 'auth-ok', 6000, 'reg181');
+        acct.secret = r.secret; acct.accountId = r.accountId;
+        return r;
+      };
+      const import181 = async (acct, profile, slotId) => {
+        const o = op181();
+        acct.client.send({ t: 'profile-import', opId: o, slotId: slotId || 'slot1',
+          profile, fingerprint: 'forjado-pelo-cliente' });
+        return acct.client.waitFor(m => m.t === 'profile-import-result' && m.opId === o,
+          6000, 'import181');
+      };
+      const native181 = async (acct, slotId, opId) => {
+        const o = opId || op181();
+        acct.client.send({ t: 'profile-create-native', opId: o, slotId: slotId || 'slot1' });
+        return acct.client.waitFor(
+          m => m.t === 'profile-create-native-result' && m.opId === o, 6000, 'native181');
+      };
+      const sync181 = async acct => {
+        const o = op181();
+        acct.client.send({ t: 'profile-sync', opId: o });
+        return acct.client.waitFor(m => m.t === 'profile-sync-result' && m.opId === o,
+          6000, 'sync181');
+      };
+      const econ181 = async (acct, kind, payload, opId) => {
+        const o = opId || op181();
+        acct.client.send({ t: 'econ', opId: o, kind, payload: payload || {} });
+        return acct.client.waitFor(m => m.t === 'econ-result' && m.opId === o,
+          6000, 'econ181 ' + kind);
+      };
+      const ticket181 = async (acct, over) => {
+        const o = op181();
+        acct.client.send(Object.assign({ t: 'catch-ticket', opId: o, rodId: 'madeira',
+          baitId: 'minhoca', bobber: [60, 160], x: 0, y: 100, vertigo: 0 }, over || {}));
+        return acct.client.waitFor(m => m.t === 'catch-ticket-result' && m.opId === o,
+          6000, 'ticket181');
+      };
+      const stream181 = async (acct, ticket, mode) => {
+        const s = ticket.session;
+        const st = ticket._st || (ticket._st = { t0: Date.now(), seq: 0,
+          fishPos: s.initialFishPos, fishVel: 0, progress: s.initialProgress,
+          barPos: 0.5, stunUntil: -1, cuts: new Set() });
+        let { seq, fishPos, fishVel, progress, barPos, stunUntil } = st;
+        for (;;) {
+          const elapsed = Date.now() - st.t0;
+          let target = 0.5;
+          for (const e of s.schedule) {
+            if (e.atMs > elapsed) break;
+            target = e.target;
+            if (e.cut && !st.cuts.has(e.atMs)) {
+              st.cuts.add(e.atMs); progress = Math.min(1, progress + 0.06);
+              stunUntil = elapsed + 350; fishVel = 0;
+            }
+          }
+          const dt = 0.04;
+          if (elapsed >= stunUntil) {
+            fishVel += (s.springK * (target - fishPos) - s.damping * fishVel) * dt;
+            fishVel = Math.max(-s.maxVel, Math.min(s.maxVel, fishVel));
+            fishPos = Math.max(0.02, Math.min(0.98, fishPos + fishVel * dt));
+          }
+          const goal = mode === 'escape' && elapsed > 250
+            ? (fishPos > 0.5 ? 0.02 : 0.98) : fishPos;
+          const step = 3.0 * dt;
+          barPos += Math.max(-step, Math.min(step, goal - barPos));
+          if (Math.abs(barPos - fishPos) <= s.barWidth / 2) {
+            progress = Math.min(1, progress + s.progRate * dt);
+          } else progress = Math.max(0, progress - s.decayRate * dt);
+          seq++;
+          acct.client.send({ t: 'catch-progress', ticketId: ticket.ticketId, seq,
+            elapsedMs: elapsed, barPos });
+          if (mode !== 'escape' && progress >= 1 &&
+              elapsed >= s.minDurationMs + 180) break;
+          if (mode === 'escape' && elapsed > 1000 && progress <= 0.01) break;
+          if (elapsed > 20000) break;
+          await sleep(40);
+        }
+        Object.assign(st, { seq, fishPos, fishVel, progress, barPos, stunUntil });
+      };
+      const claim181 = async (acct, ticketId, over, opId) => {
+        const o = opId || op181();
+        acct.client.send(Object.assign({ t: 'catch-claim', opId: o, ticketId }, over || {}));
+        return acct.client.waitFor(m => m.t === 'catch-result' && m.opId === o,
+          6000, 'claim181');
+      };
+      const waitNew181 = async (acct, fromIdx, pred, label) => {
+        const t0 = Date.now();
+        for (;;) {
+          const m = acct.client.messages.slice(fromIdx).find(pred);
+          if (m) return m;
+          if (Date.now() - t0 > 6000) throw new Error('timeout esperando: ' + label);
+          await sleep(30);
+        }
+      };
+      const catch181 = async (acct, over) => {
+        const tk = await ticket181(acct, over);
+        if (!tk.ok) return { ticket: tk, claim: null };
+        let claim = null;
+        for (let i = 0; i < 4; i++) {
+          await stream181(acct, tk, 'catch');
+          claim = await claim181(acct, tk.ticketId);
+          if (claim.ok || claim.error !== 'catch-incomplete') break;
+          if (tk._st) tk._st.progress = 0.5;
+        }
+        return { ticket: tk, claim };
+      };
+
+      const srv181 = spawnSrv(18751, env181());
+      try {
+        await waitHealth(18751);
+        const h181 = JSON.parse((await httpGet('/', 18751)).body);
+        check('v18.1 health: versão 18.1.0 + caps novas',
+          h181.version === '18.1.0' && h181.protocol === 18 &&
+          h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
+          h181.caps.includes('external-restore') &&
+          h181.caps.includes('single-instance-lock'));
+
+        // ---- import: legítimo passa quase intacto
+        const legit = await join181(18751, 'v181-legit');
+        await register181(legit);
+        const legitProfile = prof181({ coins: 25000000, level: 100, xp: 100,
+          ownedRods: ['madeira', 'primordial'], equippedRod: 'primordial',
+          stats: { totalCaught: 5000 }, materials: { perola: 100 } });
+        const impLegit = await import181(legit, legitProfile);
+        check('v18.1 import legítimo nv100: origem migrada, moedas/vara intactas',
+          impLegit.ok === true && impLegit.origin === 'migrated' &&
+          impLegit.profile.coins === 25000000 &&
+          impLegit.profile.ownedRods.includes('primordial') &&
+          impLegit.migration.status === 'migrated' &&
+          typeof impLegit.migration.fingerprint === 'string' &&
+          impLegit.migration.fingerprint !== 'forjado-pelo-cliente');
+        const syncLegit = await sync181(legit);
+        check('v18.1 profileView expõe origin+migration',
+          syncLegit.profile.origin === 'migrated' &&
+          syncLegit.profile.migration.fingerprint === impLegit.migration.fingerprint);
+
+        // ---- import: moedas adulteradas -> teto + heldCoins
+        const tamper = await join181(18751, 'v181-tamper');
+        await register181(tamper);
+        const impTamper = await import181(tamper, prof181({ coins: 999999999,
+          level: 10, stats: { totalCaught: 200 } }));
+        check('v18.1 moedas adulteradas: teto por nível + excesso em heldCoins',
+          impTamper.ok && impTamper.profile.coins === 20000 + 2998 * 100 &&
+          impTamper.profile.heldCoins === 999999999 - (20000 + 2998 * 100) &&
+          impTamper.migration.heldCoins === impTamper.profile.heldCoins &&
+          impTamper.migration.report.some(r => r.field === 'coins' && r.action === 'held'));
+
+        // ---- import: nível/XP implausíveis
+        const lvl = await join181(18751, 'v181-lvl');
+        await register181(lvl);
+        const impLvl = await import181(lvl, prof181({ level: 100, xp: 999999,
+          stats: { totalCaught: 2 }, coins: 999999999 }));
+        check('v18.1 nível 100 com 2 capturas: nível clampado + relatório',
+          impLvl.ok && impLvl.profile.level < 20 &&
+          impLvl.migration.report.some(r => r.field === 'level') &&
+          impLvl.profile.coins <= 20000 + 2998 * impLvl.profile.level ** 2);
+
+        // ---- import: itens falsos/acima do nível/pilhas
+        const fake = await join181(18751, 'v181-fake');
+        await register181(fake);
+        const manyFish = [];
+        for (let i = 0; i < 350; i++) {
+          manyFish.push({ uid: 'fake-fish-' + i, fishId: 'fish_3', weight: 1, value: 10 });
+        }
+        const manyMaps = [];
+        for (let i = 0; i < 30; i++) manyMaps.push({ uid: 'fake-map-' + i, tier: 1 });
+        const impFake = await import181(fake, prof181({ level: 5,
+          stats: { totalCaught: 100 },
+          ownedRods: ['madeira', 'primordial', 'vara_inventada'],
+          equippedRod: 'primordial', ownedBoats: ['leviata_ship'],
+          materials: { perola: 5000 }, baits: { minhoca: 5000 },
+          potions: { luck_1: 5000 }, auroraTotems: 999, treasureMaps: manyMaps,
+          fishBag: manyFish,
+          companions: { owned: ['comp_mergulhador'], active: 'comp_mergulhador' },
+          vertigoLanterns: ['lamp_coracao'], equippedLantern: 'lamp_coracao',
+          diveGear: { mask: 9, tank: 9, fins: 9 }, coldSuitOwned: true,
+          craftedUpgrades: { omniSuit: true }, vertigoMapOwned: true,
+          quests: { vq8: { prog: 1, done: true } },
+          defeatedBosses: { boss_atlantida: 3 },
+          achievements: ['ach_nv100', 'ach_1000'],
+          bestiary: { fish_3: 99999 } }));
+        const fp = impFake.profile;
+        check('v18.1 import fake: vara/barco/companion/lamparina removidos',
+          impFake.ok && !fp.ownedRods.includes('primordial') &&
+          !fp.ownedRods.includes('vara_inventada') &&
+          !fp.ownedBoats.includes('leviata_ship') &&
+          fp.companions.owned.length === 0 && fp.vertigoLanterns.length === 0 &&
+          fp.ownedRods.includes(fp.equippedRod), JSON.stringify({ rods: fp.ownedRods, boats: fp.ownedBoats, comp: fp.companions, lant: fp.vertigoLanterns, eq: fp.equippedRod }));
+        check('v18.1 import fake: pilhas 999, totem 50, mapas 20, bolsa 300',
+          fp.materials.perola === 999 && fp.baits.minhoca === 999 &&
+          fp.potions.luck_1 === 999 && fp.auroraTotems === 50 &&
+          fp.treasureMaps.length === 20 && fp.fishBag.length === 300);
+        check('v18.1 import fake: quest/chefe/conquista/mapa Vertigo/trajes barrados',
+          fp.quests.vq8.done === false &&
+          Object.keys(fp.defeatedBosses).length === 0 &&
+          fp.achievements.length === 0 &&
+          fp.vertigoMapOwned === false && fp.coldSuitOwned === false &&
+          fp.craftedUpgrades.omniSuit === false &&
+          fp.diveGear.mask <= 2 && (fp.bestiary.fish_3 || 0) <= 200 &&
+          impFake.migration.report.length >= 10, JSON.stringify({ q: fp.quests, bosses: fp.defeatedBosses, ach: fp.achievements, vm: fp.vertigoMapOwned, cold: fp.coldSuitOwned, cu: fp.craftedUpgrades, dg: fp.diveGear, best: fp.bestiary, rep: impFake.migration.report.length }));
+
+        // ---- import: reuso do mesmo save em outra conta + reimport mesmo slot
+        const clone = await join181(18751, 'v181-clone');
+        await register181(clone);
+        const impClone = await import181(clone, legitProfile);
+        check('v18.1 mesmo save em outra conta: migration-reused',
+          impClone.ok === false && impClone.error === 'migration-reused');
+        const impAgain = await import181(legit, legitProfile);
+        check('v18.1 reimport no mesmo slot: already-imported',
+          impAgain.ok === false && impAgain.error === 'already-imported');
+
+        // ---- perfil nativo
+        const nat = await join181(18751, 'v181-native');
+        await register181(nat);
+        const natOp = op181();
+        const nat1 = await native181(nat, 'slot1', natOp);
+        check('v18.1 profile-create-native: starter nativo',
+          nat1.ok === true && nat1.origin === 'native' &&
+          nat1.profile.origin === 'native' && nat1.profile.level === 1 &&
+          nat1.migration.status === 'native' && nat1.migration.fingerprint === null);
+        const natIdx = nat.client.messages.length;
+        nat.client.send({ t: 'profile-create-native', opId: natOp, slotId: 'slot1' });
+        const natReplay = await waitNew181(nat, natIdx,
+          m => m.t === 'profile-create-native-result' && m.opId === natOp, 'native replay');
+        check('v18.1 profile-create-native replay idempotente',
+          natReplay.ok === true && natReplay.replayed === true);
+        const nat2 = await native181(nat, 'slot1');
+        check('v18.1 profile-create-native em slot ocupado: erro',
+          nat2.ok === false && nat2.error === 'already-exists');
+        const impOnNative = await import181(nat, prof181({ stats: { totalCaught: 601 } }));
+        check('v18.1 import sobre perfil nativo: already-imported',
+          impOnNative.ok === false && impOnNative.error === 'already-imported');
+
+        // ---- fishing: sem sessão / claim inventado / perfect artificial
+        const fisher = await join181(18751, 'v181-fisher');
+        await register181(fisher);
+        await import181(fisher, prof181({ stats: { totalCaught: 602 } }));
+        const claimNoTicket = await claim181(fisher, 'ticket-inexistente',
+          { outcome: 'caught', perfect: true });
+        check('v18.1 claim sem ticket: recusado, sem recompensa',
+          claimNoTicket.ok === false && claimNoTicket.error === 'ticket-invalid');
+        fisher.client.send({ t: 'catch-progress', ticketId: 'ticket-inexistente',
+          seq: 1, elapsedMs: 0, barPos: 0.5 });
+        const progNoTicket = await fisher.client.waitFor(
+          m => m.t === 'catch-progress-result', 6000, 'prog sem ticket');
+        check('v18.1 progress sem ticket: recusado',
+          progNoTicket.ok === false && progNoTicket.error === 'ticket-invalid');
+
+        const tkImm = await ticket181(fisher);
+        check('v18.1 ticket traz session completa',
+          tkImm.ok && tkImm.session && tkImm.session.sessionId === tkImm.ticketId &&
+          typeof tkImm.session.seed === 'number' &&
+          tkImm.session.minDurationMs > 0 && tkImm.session.maxDurationMs >= 45000 &&
+          tkImm.session.barWidth > 0 && tkImm.session.progRate > 0 &&
+          tkImm.session.decayRate > 0 && Array.isArray(tkImm.session.schedule) &&
+          tkImm.session.schedule.length > 10 &&
+          tkImm.session.schedule[0].atMs === 0 &&
+          typeof tkImm.session.serpente === 'boolean');
+        const claimImm = await claim181(fisher, tkImm.ticketId,
+          { outcome: 'caught', perfect: true });
+        check('v18.1 claim imediato/perfect inventado: catch-incomplete',
+          claimImm.ok === false && claimImm.error === 'catch-incomplete');
+        await sleep(tkImm.session.minDurationMs + 100);
+        const claimNoStream = await claim181(fisher, tkImm.ticketId,
+          { outcome: 'caught', perfect: true, escaped: false });
+        check('v18.1 claim sem stream após minDuration: catch-incomplete',
+          claimNoStream.ok === false && claimNoStream.error === 'catch-incomplete');
+        // ticket não foi consumido: joga de verdade e captura
+        let claimReal = null;
+        for (let i = 0; i < 4; i++) {
+          await stream181(fisher, tkImm, 'catch');
+          claimReal = await claim181(fisher, tkImm.ticketId);
+          if (claimReal.ok || claimReal.error !== 'catch-incomplete') break;
+          if (tkImm._st) tkImm._st.progress = 0.5;
+        }
+        check('v18.1 ticket incompleto não consumido; stream real captura',
+          claimReal.ok === true && claimReal.outcome === 'caught' &&
+          claimReal.fish && typeof claimReal.perfect === 'boolean' &&
+          claimReal.replay && claimReal.replay.progress >= 1);
+        const fishCount1 = (await sync181(fisher)).profile.fishBag.length;
+        const claimReuse = await claim181(fisher, tkImm.ticketId);
+        check('v18.1 ticket reusado (novo opId): ticket-used, sem 2ª recompensa',
+          claimReuse.ok === false && claimReuse.error === 'ticket-used' &&
+          (await sync181(fisher)).profile.fishBag.length === fishCount1);
+
+        // repeat reward: mesmo opId devolve o mesmo peixe, sem duplicar
+        const c2 = await catch181(fisher);
+        const c2op = op181();
+        // c2 já claimou com op próprio; repete o claim do ticket com novo op
+        const c2again = await claim181(fisher, c2.ticket.ticketId, {}, c2op);
+        check('v18.1 segunda recompensa do mesmo ticket: bloqueada',
+          c2.claim.ok === true && c2again.ok === false &&
+          (await sync181(fisher)).profile.fishBag.length === fishCount1 + 1,
+          JSON.stringify({ c2: c2.claim, again: c2again, fishCount1 }));
+
+        // ---- fishing: teleporte da barra / seq / barPos / relógio
+        const tkTp = await ticket181(fisher);
+        fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 1,
+          elapsedMs: 0, barPos: 0 });
+        await sleep(50);
+        fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 2,
+          elapsedMs: 40, barPos: 1 });
+        const tpRes = await fisher.client.waitFor(
+          m => m.t === 'catch-progress-result' && m.error === 'bar-velocity',
+          6000, 'teleporte barra');
+        fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 3,
+          elapsedMs: 80, barPos: 1.5 });
+        const bpRes = await fisher.client.waitFor(
+          m => m.t === 'catch-progress-result' && m.error === 'invalid-sample',
+          6000, 'barPos fora');
+        fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 1,
+          elapsedMs: 90, barPos: 0.1 });
+        const seqRes = await fisher.client.waitFor(
+          m => m.t === 'catch-progress-result' && m.error === 'seq-not-monotonic',
+          6000, 'seq nao monotono');
+        fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 4,
+          elapsedMs: 999999, barPos: 0.1 });
+        const clockRes = await fisher.client.waitFor(
+          m => m.t === 'catch-progress-result' &&
+            (m.error === 'elapsed-out-of-range' || m.error === 'elapsed-ahead-of-server'),
+          6000, 'elapsed futuro');
+        check('v18.1 stream inválido: velocidade/barPos/seq/relógio recusados',
+          tpRes.ok === false && bpRes.ok === false && seqRes.ok === false &&
+          clockRes.ok === false);
+        tkTp._st = { t0: Date.now() - 100, seq: 4, fishPos: 0.5, fishVel: 0,
+          progress: 0.2, barPos: 0, stunUntil: -1, cuts: new Set() };
+        let claimEsc = null;
+        for (let i = 0; i < 4; i++) {
+          await stream181(fisher, tkTp, 'escape');
+          claimEsc = await claim181(fisher, tkTp.ticketId, { outcome: 'caught' });
+          if (claimEsc.ok || claimEsc.error !== 'catch-incomplete') break;
+          if (tkTp._st) tkTp._st.progress = 0.9;
+        }
+        check('v18.1 replay decide fuga (outcome do cliente ignorado)',
+          claimEsc.ok === true && claimEsc.outcome === 'escaped' && !claimEsc.fish);
+
+        // ---- fishing: vara não possuída / coordenadas falsas / sem presença
+        const tkRod = await ticket181(fisher, { rodId: 'primordial' });
+        check('v18.1 ticket com vara não possuída: rod-not-owned',
+          tkRod.ok === false && tkRod.error === 'rod-not-owned');
+        const tkFar = await ticket181(fisher, { bobber: [8000, 8000] });
+        check('v18.1 boia longe da presença: invalid-bobber',
+          tkFar.ok === false && tkFar.error === 'invalid-bobber');
+        const tkFalse = await ticket181(fisher, { x: 8000, y: 8000 });
+        check('v18.1 coordenada declarada falsa: false-position',
+          tkFalse.ok === false && tkFalse.error === 'false-position');
+        const noPres = new WsClient(); await noPres.connect(18751);
+        noPres.send({ t: 'hello', pid: 'v181-nopres', room: 'sala181',
+          name: 'nopres', sessionId: 'v181-nopres-s' });
+        await noPres.waitFor(m => m.t === 'welcome', 6000, 'welcome nopres');
+        noPres.send({ t: 'auth-register', opId: op181() });
+        await noPres.waitFor(m => m.t === 'auth-ok', 6000, 'reg nopres');
+        noPres.send({ t: 'profile-create-native', opId: op181(), slotId: 'slot1' });
+        await noPres.waitFor(m => m.t === 'profile-create-native-result', 6000, 'nat nopres');
+        const tkNoPresOp = op181();
+        noPres.send({ t: 'catch-ticket', opId: tkNoPresOp, rodId: 'improvisada',
+          baitId: 'minhoca', bobber: [60, 160] });
+        const tkNoPres = await noPres.waitFor(
+          m => m.t === 'catch-ticket-result' && m.opId === tkNoPresOp, 6000, 'ticket nopres');
+        check('v18.1 ticket sem presença: no-presence',
+          tkNoPres.ok === false && tkNoPres.error === 'no-presence');
+        noPres.destroy();
+
+        // ---- trades
+        const traderA = await join181(18751, 'v181-trade-a');
+        await register181(traderA);
+        const impTA = await import181(traderA, prof181({ stats: { totalCaught: 603 },
+          fishBag: [{ uid: 'trade-fish-a', fishId: 'fish_3', weight: 2, value: 50 }],
+          materials: { perola: 5 } }));
+        const traderB = await join181(18751, 'v181-trade-b');
+        await register181(traderB);
+        const impTB = await import181(traderB, prof181({ stats: { totalCaught: 604 },
+          fishBag: [{ uid: 'trade-fish-b', fishId: 'fish_3', weight: 3, value: 60 }] }));
+        const legacy = await join181(18751, 'v181-legacy');
+        traderA.client.send({ t: 'event', kind: 'trade-req', eid: 't181-req-leg',
+          to: legacy.pid, tid: 't181-leg' });
+        const legErr = await traderA.client.waitFor(m => m.t === 'error' &&
+          m.code === 'trade-requires-profile', 6000, 'trade legado');
+        check('v18.1 troca com legado: trade-requires-profile',
+          legErr.code === 'trade-requires-profile' && /perfil/.test(legErr.message));
+        legacy.client.destroy();
+
+        traderA.client.send({ t: 'event', kind: 'trade-req', eid: 't181-req-1',
+          to: traderB.pid, tid: 't181-1' });
+        await traderB.client.waitFor(m => m.kind === 'trade-req', 6000, 'req trade181');
+        traderB.client.send({ t: 'event', kind: 'trade-accept', eid: 't181-acc-1',
+          to: traderA.pid, tid: 't181-1' });
+        await traderA.client.waitFor(m => m.kind === 'trade-state' &&
+          m.tid === 't181-1' && m.status === 'active', 6000, 'trade ativa181');
+        // item inexistente e item do outro
+        traderA.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-x',
+          to: traderB.pid, tid: 't181-1',
+          items: [{ kind: 'fish', id: 'fish_3', uid: 'nao-existe', qty: 1 }] });
+        const offX = await traderA.client.waitFor(m => m.t === 'error' &&
+          m.code === 'item-not-owned', 6000, 'oferta inexistente');
+        traderA.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-y',
+          to: traderB.pid, tid: 't181-1',
+          items: [{ kind: 'fish', id: 'fish_3', uid: 'trade-fish-b', qty: 1 }] });
+        await sleep(300);
+        check('v18.1 oferta de item inexistente/do outro: item-not-owned',
+          offX.code === 'item-not-owned');
+        // oferta válida + hold + concorrente
+        traderA.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-1',
+          to: traderB.pid, tid: 't181-1',
+          items: [{ kind: 'fish', id: 'fish_3', uid: 'trade-fish-a', qty: 1 }] });
+        const stOffer = await traderB.client.waitFor(m => m.kind === 'trade-state' &&
+          m.tid === 't181-1' && m.offers[traderA.pid].length === 1, 6000, 'oferta181');
+        const sellHeld = await econ181(traderA, 'sell-fish', { uid: 'trade-fish-a' });
+        check('v18.1 item reservado não vende via econ (hold)',
+          sellHeld.ok === false && sellHeld.error === 'item-held');
+        const traderC = await join181(18751, 'v181-trade-c');
+        await register181(traderC);
+        await import181(traderC, prof181({ stats: { totalCaught: 605 } }));
+        traderC.client.send({ t: 'event', kind: 'trade-req', eid: 't181-req-c',
+          to: traderA.pid, tid: 't181-c' });
+        const busyErr = await traderC.client.waitFor(m => m.t === 'error' &&
+          m.code === 'trade-busy', 6000, 'trade concorrente');
+        check('v18.1 troca concorrente com quem já troca: trade-busy',
+          busyErr.code === 'trade-busy');
+        // confirmar, modificar oferta (zera), hash velho recusado, commit 1x
+        traderA.client.send({ t: 'event', kind: 'trade-confirm', eid: 't181-conf-a1',
+          to: traderB.pid, tid: 't181-1', version: stOffer.version,
+          offerHash: stOffer.offerHash });
+        await sleep(200);
+        traderB.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-b1',
+          to: traderA.pid, tid: 't181-1',
+          items: [{ kind: 'material', id: 'perola', qty: 1 }] });
+        // B não tem pérola: oferta recusada; usa poção que ele tem
+        await sleep(200);
+        traderB.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-b2',
+          to: traderA.pid, tid: 't181-1',
+          items: [{ kind: 'potion', id: 'luck_1', qty: 1 }] });
+        const stOffer2 = await traderA.client.waitFor(m => m.kind === 'trade-state' &&
+          m.tid === 't181-1' && m.offers[traderB.pid].length === 1 &&
+          m.version > stOffer.version, 6000, 'oferta modificada181');
+        check('v18.1 modificar oferta zera confirmações',
+          stOffer2.confirmed[traderA.pid] === false);
+        traderA.client.send({ t: 'event', kind: 'trade-confirm', eid: 't181-conf-old',
+          to: traderB.pid, tid: 't181-1', version: stOffer.version,
+          offerHash: stOffer.offerHash });
+        const oldErr = await traderA.client.waitFor(m => m.t === 'error' &&
+          m.code === 'trade-version-mismatch', 6000, 'confirm velho181');
+        traderA.client.send({ t: 'event', kind: 'trade-confirm', eid: 't181-conf-a2',
+          to: traderB.pid, tid: 't181-1', version: stOffer2.version,
+          offerHash: stOffer2.offerHash });
+        traderB.client.send({ t: 'event', kind: 'trade-confirm', eid: 't181-conf-b2',
+          to: traderA.pid, tid: 't181-1', version: stOffer2.version,
+          offerHash: stOffer2.offerHash });
+        const commitA = await traderA.client.waitFor(m => m.kind === 'trade-commit' &&
+          m.tid === 't181-1', 6000, 'commit181');
+        await traderB.client.waitFor(m => m.kind === 'trade-commit' &&
+          m.tid === 't181-1', 6000, 'commit181 B');
+        const commitIdx = traderA.client.messages.length;
+        traderA.client.send({ t: 'event', kind: 'trade-confirm', eid: 't181-conf-a3',
+          to: traderB.pid, tid: 't181-1', version: stOffer2.version,
+          offerHash: stOffer2.offerHash });
+        const commitAgain = await waitNew181(traderA, commitIdx,
+          m => m.kind === 'trade-commit' && m.tid === 't181-1', 'commit repetido181');
+        const profA2 = (await sync181(traderA)).profile;
+        const profB2 = (await sync181(traderB)).profile;
+        check('v18.1 commit único: peixe mudou 1x, confirm repetido idempotente',
+          oldErr.code === 'trade-version-mismatch' &&
+          commitAgain.commitId === commitA.commitId &&
+          !profA2.fishBag.some(f => f.uid === 'trade-fish-a') &&
+          profB2.fishBag.filter(f => f.uid === 'trade-fish-a').length === 1);
+        // disconnect mid-trade
+        traderA.client.send({ t: 'event', kind: 'trade-req', eid: 't181-req-2',
+          to: traderB.pid, tid: 't181-2' });
+        await traderB.client.waitFor(m => m.kind === 'trade-req' && m.tid === 't181-2',
+          6000, 'req2 181');
+        traderB.client.send({ t: 'event', kind: 'trade-accept', eid: 't181-acc-2',
+          to: traderA.pid, tid: 't181-2' });
+        await traderA.client.waitFor(m => m.kind === 'trade-state' &&
+          m.tid === 't181-2' && m.status === 'active', 6000, 'trade2 ativa');
+        traderB.client.send({ t: 'event', kind: 'trade-offer', eid: 't181-off-2',
+          to: traderA.pid, tid: 't181-2',
+          items: [{ kind: 'fish', id: 'fish_3', uid: 'trade-fish-a', qty: 1 }] });
+        await traderA.client.waitFor(m => m.kind === 'trade-state' &&
+          m.tid === 't181-2' && m.offers[traderB.pid].length === 1, 6000, 'oferta2 181');
+        traderB.client.destroy();
+        const abortDisc = await traderA.client.waitFor(m => m.kind === 'trade-abort' &&
+          m.tid === 't181-2', 8000, 'abort disconnect181');
+        check('v18.1 disconnect mid-trade aborta sem duplicar',
+          abortDisc.reason === 'disconnect');
+        traderC.client.destroy();
+
+        // ---- anti-cheat: sem auth / schema inválido / flood / manipulação
+        const anon = await join181(18751, 'v181-anon');
+        const econAnon = await econ181(anon, 'sell-fish', { uid: 'x' });
+        const tkAnon = await ticket181(anon);
+        const natAnon = await native181(anon);
+        check('v18.1 sem conta: econ/catch/native recusados',
+          econAnon.ok === false && tkAnon.ok === false && natAnon.ok === false);
+        anon.client.sendRaw('[]');
+        anon.client.sendRaw('{"t":123}');
+        anon.client.sendRaw('{"t":"mensagem-inventada"}');
+        const unk = await anon.client.waitFor(m => m.t === 'error' &&
+          m.code === 'unknown-message', 6000, 'schema invalido181');
+        anon.client.send({ t: 'ping', ts: 42 });
+        const pong = await anon.client.waitFor(m => m.t === 'pong' && m.ts === 42,
+          6000, 'pong apos schema invalido');
+        check('v18.1 schema inválido recusado e conexão segue viva',
+          unk.code === 'unknown-message' && pong.ts === 42);
+        const pongsBefore = anon.client.messages.filter(m => m.t === 'pong').length;
+        for (let i = 0; i < 150; i++) anon.client.send({ t: 'ping', ts: i });
+        await sleep(700);
+        const pongs = anon.client.messages.filter(m => m.t === 'pong').length - pongsBefore;
+        check('v18.1 flood de mensagens é limitado (rate) e servidor segue',
+          pongs > 0 && pongs < 150);
+        anon.client.destroy();
+        const buyOp = op181();
+        const coinsBefore = (await sync181(fisher)).profile.coins;
+        const buy1 = await econ181(fisher, 'buy',
+          { cat: 'bait', id: 'minhoca', qty: 1, price: 0, coins: 999999999 }, buyOp);
+        const buyIdx = fisher.client.messages.length;
+        fisher.client.send({ t: 'econ', opId: buyOp, kind: 'buy',
+          payload: { cat: 'bait', id: 'minhoca', qty: 1, price: 0 } });
+        const buy2 = await waitNew181(fisher, buyIdx,
+          m => m.t === 'econ-result' && m.opId === buyOp, 'buy replay');
+        const coinsAfter = (await sync181(fisher)).profile.coins;
+        check('v18.1 preço/moedas do cliente ignorados; tx repetida não debita 2x',
+          buy1.ok === true && buy2.replayed === true &&
+          coinsAfter === coinsBefore - buy1.result.price && buy1.result.price > 0);
+        const questFake = await econ181(fisher, 'claim', { source: 'quest', id: 'q6' });
+        check('v18.1 claim de quest não concluída: recusado',
+          questFake.ok === false);
+        [legit, tamper, lvl, fake, clone, nat, fisher, traderA].forEach(a => a.client.destroy());
+      } finally { await killWait(srv181); }
+
+      // ---- ranking nativo separado (servidor próprio, torneio curto)
+      {
+        const dirRank = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-rank-'));
+        const srvRank = spawnSrv(18752, env181({
+          OO_STATE_FILE: path.join(dirRank, 'state.json'), OO_TOURNAMENT_SEC: '120' }));
+        try {
+          await waitHealth(18752);
+          const mig = await join181(18752, 'v181-rank-mig');
+          await register181(mig);
+          await import181(mig, prof181({ stats: { totalCaught: 700 } }));
+          const natR = await join181(18752, 'v181-rank-nat');
+          await register181(natR);
+          await native181(natR);
+          // nativo ganha isca p/ pescar (starter já tem minhoca)
+          const cMig = await catch181(mig);
+          const cNat = await catch181(natR, { rodId: 'improvisada' });
+          check('v18.1 ranking: migrado e nativo capturam p/ pontuar',
+            cMig.claim && cMig.claim.ok && cNat.claim && cNat.claim.ok);
+          mig.client.send({ t: 'act', opId: op181(), kind: 'state', payload: {} });
+          const actSt = await mig.client.waitFor(m => m.t === 'act-result' &&
+            m.kind === 'state', 6000, 'act state181');
+          const ranking = actSt.act.tournament.ranking || [];
+          const nativeRanking = actSt.act.tournament.nativeRanking || [];
+          check('v18.1 ranking geral tem selo de origem; nativo exclui migrado',
+            ranking.some(e => e.origin === 'migrated') &&
+            ranking.some(e => e.origin === 'native') &&
+            nativeRanking.length > 0 &&
+            nativeRanking.every(e => e.origin === 'native'));
+          mig.client.destroy(); natR.client.destroy();
+        } finally { await killWait(srvRank); }
+      }
+
+      // ---- ticket expirado (sessão)
+      {
+        const dirExp = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-exp-'));
+        const srvExp = spawnSrv(18753, env181({
+          OO_STATE_FILE: path.join(dirExp, 'state.json'), OO_TICKET_TTL_SEC: '1' }));
+        try {
+          await waitHealth(18753);
+          const a = await join181(18753, 'v181-exp');
+          await register181(a);
+          await native181(a);
+          const tk = await ticket181(a, { rodId: 'improvisada' });
+          await sleep(1300);
+          const cl = await claim181(a, tk.ticketId, { outcome: 'caught' });
+          check('v18.1 sessão expirada: sem recompensa',
+            tk.ok && cl.ok === false && cl.error === 'ticket-expired' &&
+            (await sync181(a)).profile.fishBag.length === 0);
+          a.client.destroy();
+        } finally { await killWait(srvExp); }
+      }
+
+      // ---- persistência: restart + restore externo + lock + falhas
+      {
+        const dirP = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-persist-'));
+        const stateP = path.join(dirP, 'state.json');
+        // 1) cria conta/perfil nativo e desliga (restart)
+        let srvP = spawnSrv(18754, env181({ OO_STATE_FILE: stateP }));
+        await waitHealth(18754);
+        const aP = await join181(18754, 'v181-persist');
+        await register181(aP);
+        await native181(aP);
+        const secretP = aP.secret; const accountP = aP.accountId;
+        aP.client.destroy();
+        await killWait(srvP);
+        const snapshotBody = fs181.readFileSync(stateP, 'utf8');
+        const snapshotGen = JSON.parse(snapshotBody).generation;
+        check('v18.1 snapshot local gravado com geração', snapshotGen >= 1);
+        // servidor de snapshot externo
+        let servedBody = snapshotBody;
+        let sawAuth = null;
+        const snapSrv = http181.createServer((req, res) => {
+          sawAuth = req.headers.authorization || null;
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(servedBody);
+        });
+        await new Promise(r => snapSrv.listen(18760, '127.0.0.1', r));
+        const restoreEnv = {
+          OO_STATE_RESTORE_URL: 'http://127.0.0.1:18760/oo-state',
+          OO_STATE_WEBHOOK_SECRET: 'segredo-teste-181' };
+        // 2) restore externo válido em estado local novo
+        const dirP2 = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-restore-'));
+        srvP = spawnSrv(18754, env181(Object.assign(
+          { OO_STATE_FILE: path.join(dirP2, 'state.json') }, restoreEnv)));
+        await waitHealth(18754);
+        let hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 restore externo válido no boot',
+          hP.persistence.restoredFrom === 'externo' &&
+          /^ok-geracao-/.test(hP.persistence.externalRestore) && hP.accounts >= 1 &&
+          sawAuth === 'Bearer segredo-teste-181');
+        const bP = await join181(18754, 'v181-persist', 'sala181',
+          { accountId: accountP, secret: secretP });
+        const syncP = await sync181(bP);
+        check('v18.1 conta/perfil nativo restaurados do externo',
+          bP.welcome.account && bP.welcome.account.exists === true &&
+          syncP.profile.origin === 'native',
+          JSON.stringify(bP.welcome.account));
+        bP.client.destroy();
+        await killWait(srvP);
+        // 3) externo velho não sobrescreve local mais novo
+        srvP = spawnSrv(18754, env181(Object.assign(
+          { OO_STATE_FILE: path.join(dirP2, 'state.json') }, restoreEnv)));
+        await waitHealth(18754);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 snapshot externo velho não sobrescreve local novo',
+          hP.persistence.restoredFrom === 'local' &&
+          /^ok-geracao-/.test(hP.persistence.externalRestore) &&
+          hP.persistence.generation > snapshotGen);
+        await killWait(srvP);
+        // 4) local corrompido + externo válido -> externo, corrompido preservado
+        fs181.writeFileSync(path.join(dirP2, 'state.json'), '{"quebrado":');
+        fs181.readdirSync(dirP2).filter(f => f.includes('.bak'))
+          .forEach(f => fs181.writeFileSync(path.join(dirP2, f), '{"quebrado":'));
+        srvP = spawnSrv(18754, env181(Object.assign(
+          { OO_STATE_FILE: path.join(dirP2, 'state.json') }, restoreEnv)));
+        await waitHealth(18754);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        const corruptKept = fs181.readdirSync(dirP2)
+          .some(f => f.includes('.corrupt-'));
+        check('v18.1 local corrompido + externo válido: usa externo, preserva corrompido',
+          hP.persistence.restoredFrom === 'externo' && corruptKept &&
+          hP.persistence.econLocked === false);
+        await killWait(srvP);
+        // 5) externo adulterado + sem local válido -> fail-closed
+        const tampered = JSON.parse(snapshotBody);
+        tampered.payload.accounts = {};
+        servedBody = JSON.stringify(tampered);
+        const dirP3 = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-tamper-'));
+        srvP = spawnSrv(18754, env181(Object.assign(
+          { OO_STATE_FILE: path.join(dirP3, 'state.json') }, restoreEnv)));
+        await waitHealth(18754);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 externo adulterado sem local: rejeitado + fail-closed',
+          hP.persistence.externalRestore === 'rejeitado' &&
+          hP.persistence.econLocked === true);
+        await killWait(srvP);
+        // 6) externo indisponível + local válido -> local
+        srvP = spawnSrv(18754, env181({
+          OO_STATE_FILE: stateP,
+          OO_STATE_RESTORE_URL: 'http://127.0.0.1:18999/oo-state',
+          OO_STATE_RESTORE_TIMEOUT_MS: '1500' }));
+        await waitHealth(18754);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 externo indisponível: logado, local usado (restart ok)',
+          hP.persistence.restoredFrom === 'local' &&
+          hP.persistence.externalRestore === 'indisponivel' &&
+          hP.accounts >= 1);
+        // 7) lock: segunda instância no mesmo estado é recusada
+        const srvDup = spawnSrv(18755, env181({ OO_STATE_FILE: stateP }));
+        const dupExit = await new Promise(resolve => {
+          const to = setTimeout(() => resolve(null), 6000);
+          srvDup.once('exit', code => { clearTimeout(to); resolve(code); });
+        });
+        check('v18.1 lock: segunda instância recusada',
+          dupExit === 1 && /lock|instância/i.test(srvDup._stderr || ''));
+        if (dupExit === null) await killWait(srvDup);
+        await killWait(srvP);
+        // após shutdown o lock libera
+        srvP = spawnSrv(18754, env181({ OO_STATE_FILE: stateP }));
+        await waitHealth(18754);
+        check('v18.1 lock liberado após shutdown', true);
+        await killWait(srvP);
+        // 8) lock stale (pid morto + heartbeat velho) é assumido
+        fs181.writeFileSync(stateP + '.lock', JSON.stringify({
+          pid: 999999, heartbeat: Date.now() - 3600e3, startedAt: Date.now() - 3600e3 }));
+        srvP = spawnSrv(18754, env181({ OO_STATE_FILE: stateP }));
+        await waitHealth(18754);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 lock stale assumido', hP.persistence.lockHeld === true);
+        await killWait(srvP);
+        snapSrv.close();
+        // 9) falha de escrita: servidor segue, erro exposto, sem perda silenciosa
+        const dirW = fs181.mkdtempSync(path.join(os181.tmpdir(), 'oo181-write-'));
+        const stateW = path.join(dirW, 'state.json');
+        srvP = spawnSrv(18754, env181({ OO_STATE_FILE: stateW }));
+        await waitHealth(18754);
+        const aW = await join181(18754, 'v181-write');
+        await register181(aW);
+        await native181(aW);
+        // troca o diretório do estado por um arquivo: save falha mesmo
+        // rodando como root (chmod não bloquearia)
+        fs181.renameSync(dirW, dirW + '-movido');
+        fs181.writeFileSync(dirW, 'bloqueio');
+        await native181(aW, 'slot2');
+        await sleep(300);
+        hP = JSON.parse((await httpGet('/', 18754)).body);
+        check('v18.1 falha de escrita: servidor de pé + lastError exposto',
+          hP.ok === true && typeof hP.persistence.lastError === 'string' &&
+          hP.persistence.lastError.length > 0,
+          JSON.stringify(hP.persistence));
+        aW.client.destroy();
+        await killWait(srvP);
+      }
+    }
+
 
   } finally {
     server.kill('SIGTERM');

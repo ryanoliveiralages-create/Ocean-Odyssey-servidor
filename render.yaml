@@ -17,9 +17,19 @@ services:
       # Em produção, exija Origin no handshake WebSocket.
       - key: OO_REQUIRE_ORIGIN
         value: "1"
-      # v18 persistência schema 2 (contas/perfis/ledger/guildas + backups
-      # rotativos): no plano free o disco é EFÊMERO e o snapshot
-      # (./oo-state.json) SOME em deploy/restart — contas e perfis se
-      # perdem. Com disco persistente, descomente e aponte p/ o mount.
+      # v18.1 persistência schema 2 (contas/perfis/ledger/guildas + backups
+      # rotativos + lock de instância única): no plano free o disco é
+      # EFÊMERO e o snapshot (./oo-state.json) SOME em deploy/restart —
+      # contas e perfis se perdem. Opções: (1) disco persistente (plano
+      # pago) + OO_STATE_FILE no mount; ou (2) webhook que guarda o
+      # snapshot + OO_STATE_RESTORE_URL servindo o último no boot.
+      # Atualizar: suba no GitHub e, se não redeployar sozinho, use
+      # Manual Deploy > Deploy latest commit; confira a version no health.
       # - key: OO_STATE_FILE
       #   value: /data/oo-state.json
+      # - key: OO_STATE_WEBHOOK_URL
+      #   value: https://exemplo.com/oo-state
+      # - key: OO_STATE_RESTORE_URL
+      #   value: https://exemplo.com/oo-state
+      # - key: OO_STATE_WEBHOOK_SECRET
+      #   sync: false
