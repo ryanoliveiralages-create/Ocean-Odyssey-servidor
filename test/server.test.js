@@ -581,9 +581,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.1.1',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.2.0',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.1.1', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.2.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -763,6 +763,28 @@ async function main() {
         allowed.every(t => !srv.isFilteredText(t)),
         allowed.filter(t => srv.isFilteredText(t)).join(','));
       check('espécies unit: tabela com 218 espécies', srv.SPECIES.length === 218);
+      // v18.2: segredos do oceano global + materiais 11x + reparo
+      const sc = srv.SECRET_CONDITIONS || {};
+      check('v18.2 segredos: 16 ilhas com condições distintas',
+        Object.keys(sc).length === 16 &&
+        new Set(Object.values(sc).map(c => [c.season, c.weather, c.period, !!c.aurora].join('|'))).size === 16);
+      check('v18.2 segredo vulcânico = Verão + Limpo + dia',
+        sc.vulcanica && sc.vulcanica.season === 'Verão' &&
+        sc.vulcanica.weather === 'Ensolarado' && sc.vulcanica.period === 'dia' && !sc.vulcanica.aurora);
+      check('v18.2 segredos: 2 exigem Aurora, recompensas >> 2500',
+        Object.values(sc).filter(c => c.aurora).length === 2 &&
+        Object.values(sc).every(c => c.coins >= 7500 && c.knowledge >= 30 && c.mat && c.mat[1] > 0));
+      const cand = srv.secretCandidates(srv.CAT.regions.vulcanica, 'vulcanica');
+      check('v18.2 segredo: posição determinística no anel da ilha',
+        cand.length === 40 && cand.every(c => {
+          const d = Math.hypot(c.x - 4390, c.y - 2190);
+          return d > 465 * 0.5 && d < 465 * 1.0;
+        }));
+      const matPrices = Object.values(srv.CAT.merchant).flat()
+        .filter(e => e[0] === 'mat').map(e => e[3]);
+      check('v18.2 materiais das lojas +1000% (11x: 90->990, 24000->264000)',
+        matPrices.length === 22 && matPrices.includes(990) && matPrices.includes(264000) &&
+        !matPrices.includes(90) && !matPrices.includes(24000));
       const fakeRoom = { ev: null, lastEv: null };
       const fakePlayer = { hasState: false, vertigo: 0, lastCatchAt: 0, rate: { catch: [] } };
       check('catch unit: espécie inventada rejeitada',
@@ -1091,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.1.1 no health', health7.version === '18.1.1');
+      check('servidor v18.1.1 no health', health7.version === '18.2.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1181,7 +1203,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.1.1' && health8.persistence.enabled === true &&
+        health8.version === '18.2.0' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1658,8 +1680,8 @@ async function main() {
       let server18 = spawnSrv(PORT18, env18);
       try {
         const health18 = await waitHealth(PORT18);
-        check('v18 health: versão 18.1.1 + protocol/caps/econLocked=false',
-          health18.version === '18.1.1' && health18.protocol === 18 &&
+        check('v18 health: versão 18.2.0 + protocol/caps/econLocked=false',
+          health18.version === '18.2.0' && health18.protocol === 18 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
@@ -2632,8 +2654,8 @@ async function main() {
       try {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
-        check('v18.1 health: versão 18.1.1 + caps novas',
-          h181.version === '18.1.1' && h181.protocol === 18 &&
+        check('v18.1 health: versão 18.2.0 + caps novas',
+          h181.version === '18.2.0' && h181.protocol === 18 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -3441,8 +3463,8 @@ async function main() {
       let srv11 = spawnSrv(PORT11, env11());
       try {
         const h11 = await waitHealth(PORT11);
-        check('v18.1.1 health: versão 18.1.1 + caps novas',
-          h11.version === '18.1.1' &&
+        check('v18.1.1 health: versão 18.2.0 + caps novas',
+          h11.version === '18.2.0' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&

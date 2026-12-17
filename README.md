@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v18.1.1)
+# Ocean Odyssey — Servidor Multiplayer (v18.2.0)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -24,6 +24,18 @@ autoritativa** (o servidor manda o roteiro do minigame, o cliente transmite
 a barra e o servidor replaya p/ decidir captura/fuga/perfect), troca
 **só** entre perfis autoritativos e **restore externo** do snapshot no
 boot + lock de instância única.
+
+Na **v18.2.0** (Segredos do Oceano): o resgate de segredo de região
+(`claim {source:'secret'}`) é validado contra as **condições do oceano
+global da sala** (estação real de 9h, clima da sala, dia/noite do relógio
+da sala e Aurora da sala — clima local de ilha não existe no servidor) e
+contra a **posição determinística** do brilho (mesmo hash do cliente);
+recompensas novas de 7.500–118.500 moedas + Conhecimento + material +
+Relíquias nos mais difíceis. Nova transação **`repair-boat`** (reparo do
+casco: debita `ceil(points × (8 + preçoDoBarco/25000))`, mesmo preço do
+cliente; o casco é estado local aditivo do aparelho). Preços de
+**materiais nas lojas dos Irmãos +1000% (11×)**, iguais aos do cliente.
+**Cliente e servidor precisam atualizar juntos** (v18.2 + 18.2.0).
 
 Na **v18.1.1** (correção): migração em **três classes**
 (`native-verified` / `migrated-evidence` / `migrated-unverified`) com
@@ -61,7 +73,7 @@ npm start
 Saída esperada:
 
 ```
-[ocean-odyssey] servidor v18.1.1 ouvindo em 0.0.0.0:8080 (health: GET /)
+[ocean-odyssey] servidor v18.2.0 ouvindo em 0.0.0.0:8080 (health: GET /)
 ```
 
 Confira no navegador: `http://localhost:8080/` → deve mostrar algo como
@@ -919,7 +931,7 @@ humanidade.
 ### Health check
 
 `GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
-"version":"18.1.1","protocol":18,"caps":[...],"rooms":N,"players":M,`
+"version":"18.2.0","protocol":18,"caps":[...],"rooms":N,"players":M,`
 `"online":X,"reconnecting":Y,"connections":C,"accounts":A,"guilds":G,`
 `"econLocked":bool,"persistence":{"enabled":true,"schema":2,"generation":N,`
 `"econLocked":bool,"accounts":A,"guilds":G,"lastSaveAt":epochMs|null,`
