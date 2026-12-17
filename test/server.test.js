@@ -581,9 +581,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.2.1',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.3.0',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.2.1', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.3.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -1113,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.1.1 no health', health7.version === '18.2.1');
+      check('servidor v18.3.0 no health', health7.version === '18.3.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1203,7 +1203,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.2.1' && health8.persistence.enabled === true &&
+        health8.version === '18.3.0' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1680,19 +1680,23 @@ async function main() {
       let server18 = spawnSrv(PORT18, env18);
       try {
         const health18 = await waitHealth(PORT18);
-        check('v18 health: versão 18.2.1 + protocol/caps/econLocked=false',
-          health18.version === '18.2.1' && health18.protocol === 18 &&
+        check('v18 health: versão 18.3.0 + protocol/caps/econLocked=false',
+          health18.version === '18.3.0' && health18.protocol === 18 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
         const A = await makeAccount('v18-alice', 'Alice');
-        check('v18 welcome: protocol/caps/account sem perfil/act/guild null',
+        check('v18.3 welcome: protocol/caps/conta automática sem perfil/act/guild null',
           A.welcome.protocol === 18 && A.welcome.caps.includes('guilds') &&
-          A.welcome.account.exists === false && A.welcome.account.profile === null &&
+          A.welcome.caps.includes('auto-identity') &&
+          A.welcome.caps.includes('profile-auto-sync') &&
+          A.welcome.account.exists === true && A.welcome.account.auto === true &&
+          A.welcome.account.profile === null &&
           !!A.welcome.act.tournament && A.welcome.guild === null);
-        check('v18 auth-register: accountId+secret+recoveryCode uma vez',
-          /^acc_/.test(A.auth.accountId) && A.auth.secret.length >= 40 &&
-          /^[A-Z0-9]{4}(-[A-Z0-9]{4}){3}$/.test(A.auth.recoveryCode));
+        check('v18.3 auth-register em conta automática: ok SEM secret/recovery',
+          /^acc_/.test(A.auth.accountId) && A.auth.ok === true &&
+          A.auth.auto === true && !('secret' in A.auth) &&
+          !('recoveryCode' in A.auth));
         check('v18 profile-import: ok, rev=1, perfil saneado (moedas/nível/peixes)',
           A.imported.ok === true && A.imported.rev === 1 &&
           A.imported.profile.coins === 2000000 && A.imported.profile.level === 70 &&
@@ -2298,38 +2302,45 @@ async function main() {
         check('v18 torneio 10min (8s no teste) finaliza e credita pódio',
           !!podiumClaim && podiumClaim.credited === true);
 
-        // --- auth: revoke/recover/login errado
+        // --- v18.3 auth sem fricção: revoke auto é no-op sem segredo;
+        // credencial inválida no hello cai p/ identidade automática (não
+        // fecha 4003); recover com código errado continua auth-invalid;
+        // reconexão é pid+stok (token do aparelho), sem códigos.
         const revokeOp = op();
         A.client.send({ t: 'auth-revoke', opId: revokeOp });
         const revoked = await A.client.waitFor(
-          m => m.t === 'auth-ok' && m.opId === revokeOp, 6000, 'revoke');
-        check('v18 auth-revoke rotaciona segredo', !!revoked.secret &&
-          revoked.secret !== A.auth.secret);
-        const oldSecretClient = new WsClient(); await oldSecretClient.connect(PORT18);
-        oldSecretClient.send(hello18('v18-alice2', 'Alice2',
-          { accountId: A.auth.accountId, secret: A.auth.secret, stok: null }));
-        const oldSecretErr = await oldSecretClient.waitFor(
-          m => m.t === 'error' && m.code === 'auth-invalid', 6000, 'segredo velho');
-        check('v18 segredo antigo recusado após revoke (4003)',
-          !!oldSecretErr && (await oldSecretClient.waitClosed()) === 4003);
-        oldSecretClient.destroy();
+          m => m.t === 'auth-ok' && m.opId === revokeOp, 6000, 'revoke auto');
+        check('v18.3 auth-revoke em conta automática: ok sem emitir segredo',
+          revoked.ok === true && revoked.auto === true &&
+          revoked.rotated === false && !('secret' in revoked));
+        const badCredClient = new WsClient(); await badCredClient.connect(PORT18);
+        badCredClient.send(hello18('v18-alice2', 'Alice2',
+          { accountId: A.auth.accountId, secret: 'segredo-errado-velho-0123456789abcdef', stok: null }));
+        const badCredWelcome = await badCredClient.waitFor(
+          m => m.t === 'welcome', 6000, 'credencial inválida cai p/ auto');
+        check('v18.3 secret inválido no hello: welcome auto (sem 4003, conta própria)',
+          badCredWelcome.account.exists === true &&
+          badCredWelcome.account.auto === true &&
+          badCredWelcome.account.accountId !== A.auth.accountId &&
+          badCredClient.closed === false);
+        badCredClient.destroy();
         const recoverClient = new WsClient(); await recoverClient.connect(PORT18);
         const recOp = op();
         recoverClient.send({ t: 'auth-recover', opId: recOp,
-          accountId: A.auth.accountId, recoveryCode: A.auth.recoveryCode });
-        const recovered = await recoverClient.waitFor(
-          m => m.t === 'auth-ok' && m.opId === recOp, 6000, 'recover');
-        check('v18 auth-recover pré-hello emite segredo+código novos',
-          !!recovered.secret && recovered.secret !== revoked.secret &&
-          recovered.recoveryCode !== A.auth.recoveryCode);
+          accountId: A.auth.accountId, recoveryCode: 'XXXX-XXXX-XXXX-XXXX' });
+        const recoverErr = await recoverClient.waitFor(
+          m => m.t === 'error' && m.code === 'auth-invalid', 6000, 'recover errado');
+        check('v18.3 auth-recover com código errado: auth-invalid (legado preservado)',
+          !!recoverErr);
         recoverClient.destroy();
         const loginClient = new WsClient(); await loginClient.connect(PORT18);
-        loginClient.send(hello18('v18-alice', 'Alice',
-          { accountId: A.auth.accountId, secret: recovered.secret, stok: null }));
+        loginClient.send(hello18('v18-alice', 'Alice')); // stok do aparelho (harness)
         const loginWelcome = await loginClient.waitFor(
-          m => m.t === 'welcome', 6000, 'login conta');
-        check('v18 hello com accountId+secret traz perfil/guilda no welcome',
-          loginWelcome.account.exists === true && !!loginWelcome.account.profile &&
+          m => m.t === 'welcome', 6000, 'reconexão pid+stok');
+        check('v18.3 reconexão pid+stok traz mesma conta/perfil/guilda no welcome',
+          loginWelcome.account.exists === true &&
+          loginWelcome.account.accountId === A.auth.accountId &&
+          !!loginWelcome.account.profile &&
           loginWelcome.guild && loginWelcome.guild.tag === 'PDA');
         A.client = loginClient; // takeover da identidade
         A.seq = { n: 0 };
@@ -2344,10 +2355,10 @@ async function main() {
         check('v18 snapshot schema2 envelope+checksum válido',
           stateJson18.schema === 2 && stateJson18.generation > 0 &&
           typeof stateJson18.checksum === 'string');
-        check('v18 segredos nunca em disco (só hashes)',
-          !stateText18.includes(recovered.secret) &&
-          !stateText18.includes(recovered.recoveryCode) &&
-          !stateText18.includes(A.auth.secret));
+        check('v18.3 token/segredos nunca em disco (só hashes; conta auto persiste)',
+          !stateText18.includes(loginWelcome.sessionToken) &&
+          stateJson18.payload.accounts.some(a => a.id === A.auth.accountId &&
+            a.auto === true && a.boundPid === 'v18-alice'));
         check('v18 ledger hash-chain íntegra no snapshot',
           srv.verifyLedgerChain(stateJson18.payload.ledger) &&
           stateJson18.payload.ledger.length > 5);
@@ -2365,8 +2376,7 @@ async function main() {
           health18b.persistence.restored === true && health18b.accounts >= 3 &&
           health18b.guilds >= 1);
         const relogin = new WsClient(); await relogin.connect(PORT18);
-        relogin.send(hello18('v18-alice', 'Alice',
-          { accountId: A.auth.accountId, secret: recovered.secret, stok: null }));
+        relogin.send(hello18('v18-alice', 'Alice')); // pid+stok pós-restart
         const reloginWelcome = await relogin.waitFor(
           m => m.t === 'welcome', 6000, 'relogin restart');
         check('v18 restart: perfil com mesmas moedas/rev',
@@ -2677,8 +2687,8 @@ async function main() {
       try {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
-        check('v18.1 health: versão 18.2.1 + caps novas',
-          h181.version === '18.2.1' && h181.protocol === 18 &&
+        check('v18.1 health: versão 18.3.0 + caps novas',
+          h181.version === '18.3.0' && h181.protocol === 18 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -3072,8 +3082,15 @@ async function main() {
         const econAnon = await econ181(anon, 'sell-fish', { uid: 'x' });
         const tkAnon = await ticket181(anon);
         const natAnon = await native181(anon);
-        check('v18.1 sem conta: econ/catch/native recusados',
-          econAnon.ok === false && tkAnon.ok === false && natAnon.ok === false);
+        // v18.3: hello já cria conta automática; sem PERFIL econ/catch
+        // recusam (no-profile) e o native cria o perfil na conta auto.
+        check('v18.3 conta automática sem perfil: econ/catch recusados, native cria',
+          anon.welcome.account.auto === true &&
+          econAnon.ok === false && econAnon.error === 'no-profile' &&
+          tkAnon.ok === false && tkAnon.error === 'no-profile' &&
+          natAnon.ok === true && natAnon.class === 'native-verified',
+          JSON.stringify({ econ: econAnon.error, tk: tkAnon.error,
+            nat: natAnon.error || natAnon.class }));
         anon.client.sendRaw('[]');
         anon.client.sendRaw('{"t":123}');
         anon.client.sendRaw('{"t":"mensagem-inventada"}');
@@ -3486,8 +3503,8 @@ async function main() {
       let srv11 = spawnSrv(PORT11, env11());
       try {
         const h11 = await waitHealth(PORT11);
-        check('v18.1.1 health: versão 18.2.1 + caps novas',
-          h11.version === '18.2.1' &&
+        check('v18.1.1 health: versão 18.3.0 + caps novas',
+          h11.version === '18.3.0' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&

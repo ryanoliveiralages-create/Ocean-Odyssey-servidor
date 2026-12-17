@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.1.1)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.3.0)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,7 +26,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.2.1';
+const VERSION = '18.3.0';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -480,6 +480,15 @@ function validateCatch(msg, room, player, t) {
       Math.hypot(x - player.x, y - player.y) > 1500) {
     return reject('position-mismatch',
       'catch: posição da captura longe demais da presença validada.');
+  }
+  // Presença validada contradiz a espécie: peixe de Vertigo com presença
+  // na superfície (ou vice-versa) é recusado mesmo se v/region forem
+  // omitidos. Relíquia Encantada pode em qualquer lugar. Sem presença
+  // ainda (legado), vale o v/region declarado acima.
+  if (player && player.hasState && sp.id !== 'relic_encantada' &&
+      (player.vertigo === 1) !== (sp.region === 'vertigo')) {
+    return reject('region-mismatch',
+      'catch: presença (Vertigo/superfície) não bate com a espécie.');
   }
   // Taxa: intervalo mínimo entre capturas aceitas + teto por minuto.
   // (Pescar de verdade leva cast+espera+minigame; isto barra spam/injeção.)
@@ -1735,7 +1744,7 @@ function newPlayer(pid, msg, conn) {
     filteredName: null, nameErrorPending: false,
     neonSince: 0, neonSent: false,
     x: 0, y: 0, vx: 0, vy: 0, dir: '', state: '',
-    vertigo: 0, inBoat: 0, angle: 0, boatSpeed: 0, rodState: '', bobber: null,
+    vertigo: bool01(msg.vertigo), inBoat: 0, angle: 0, boatSpeed: 0, rodState: '', bobber: null,
     moving: 0, diving: 0, teleport: 0, suit: '', mask: null, tank: null,
     seq: -1, hasState: false, jumpFree: true, lastStateAt: 0,
     stale: false, graceUntil: null, conn: null,
@@ -1798,19 +1807,17 @@ function handleHello(conn, msg) {
     if (conn.room.id === roomId && conn.player.pid === pid) return sendWelcome(conn); // hello repetido
     return conn.sendError('already-joined', 'Esta conexão já entrou numa sala; abra uma nova conexão para trocar.');
   }
-  // v18: credencial de conta (accountId+secret) autentica a economia e
-  // dispensa o stok legado (a conta prova a identidade; token rotaciona).
-  if (!helloAccountAuth(conn, msg)) return;
-  // v17.2: pid conhecido exige o token de sessão (stok). Sem token válido
-  // não admite, não cria sala e NÃO derruba a sessão legítima conectada.
-  const knownToken = sessionTokens.get(pid);
-  if (!conn.accountId && knownToken && !tokenMatches(knownToken, msg.stok, now())) {
-    conn.send({ t: 'error', code: 'session-token-invalid',
-      type: 'session-token-invalid',
-      message: 'Token de sessão inválido ou ausente para este pid. Use o sessionToken do último welcome (campo stok do hello) ou entre com um pid novo.' });
-    conn.close(4003, 'session-token-invalid');
-    return;
-  }
+  // v18.3 identidade sem fricção: credencial legada VÁLIDA (accountId+
+  // secret) autentica e dispensa o stok (compatibilidade, sem wipe);
+  // credencial inválida/velha NÃO fecha mais 4003 — é ignorada (auditoria)
+  // e o hello cai p/ a identidade automática do aparelho (pid+stok).
+  helloAccountAuth(conn, msg);
+  // Conta vinculada ao pid exige stok válido (pid sozinho não toma conta
+  // de ninguém); pid novo/sem conta cria conta interna automática só
+  // depois da admissão na sala (finalizeAutoIdentity), p/ sala cheia não
+  // deixar conta órfã sem token entregue. Impersonação: 4003, sem admitir
+  // e sem derrubar quem já está conectado.
+  if (!resolveDeviceIdentity(conn, msg, pid)) return;
   let room = rooms.get(roomId);
   if (!room) {
     room = new Room(roomId);
@@ -1845,11 +1852,13 @@ function handleHello(conn, msg) {
     existing.stale = false;
     existing.graceUntil = null;
     existing.sessionId = cleanSessionId(msg.sessionId, pid);
+    if (msg.vertigo !== undefined) existing.vertigo = bool01(msg.vertigo);
     applyIdentityFields(existing, msg);
     existing.seq = -1;              // seq pode recomeçar na reconexão
     existing.jumpFree = true;       // 1º state pós-reconexão não sofre anti-salto
     existing.lastSeen = t;
     conn.player = existing; conn.room = room;
+    finalizeAutoIdentity(conn, msg, pid);
     existing.accountId = conn.accountId;
     syncGuildTag(conn);
     conn._sessionToken = issueOrRotateToken(pid, t);   // rotaciona a cada hello aceito
@@ -1866,6 +1875,7 @@ function handleHello(conn, msg) {
   p.conn = conn;
   room.players.set(pid, p);
   conn.player = p; conn.room = room;
+  finalizeAutoIdentity(conn, msg, pid);
   p.accountId = conn.accountId;
   syncGuildTag(conn);
   conn._sessionToken = issueOrRotateToken(pid, now());
@@ -2652,6 +2662,7 @@ function handleMessage(conn, msg) {
     case 'auth-register': return handleAuthRegister(conn, msg);
     case 'auth-revoke': return handleAuthRevoke(conn, msg);
     case 'profile-import': return handleProfileImport(conn, msg);
+    case 'profile-auto-sync': return handleProfileAutoSync(conn, msg);
     case 'profile-revalidate': return handleProfileRevalidate(conn, msg);
     case 'profile-create-native': return handleProfileCreateNative(conn, msg);
     case 'catch-cancel': return handleCatchCancel(conn, msg);
@@ -2702,7 +2713,9 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   // v18.1.1
   'migration-classes', 'migration-quarantine', 'profile-revalidate',
   'catch-ticket-states', 'catch-cancel', 'catch-status',
-  'catch-schedule-window', 'catch-challenge', 'competitive-eligibility'];
+  'catch-schedule-window', 'catch-challenge', 'competitive-eligibility',
+  // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
+  'auto-identity', 'profile-auto-sync'];
 const RARITY_ORDER = ['Lixo', 'Comum', 'Incomum', 'Raro', 'MuitoRaro', 'Epico',
   'Lendario', 'Mitico', 'Exotico', 'Secreto', 'Reliquia'];
 const RARITY_RANK = Object.fromEntries(RARITY_ORDER.map((r, i) => [r, i]));
@@ -3783,9 +3796,11 @@ function profileView(profile) {
 }
 function accountView(conn) {
   const acc = getAccount(conn);
-  if (!acc) return { exists: false, rev: 0, profile: null, pendingClaims: [] };
+  if (!acc) return { exists: false, auto: false, identity: null, rev: 0,
+    profile: null, pendingClaims: [] };
   const profile = getProfile(conn);
-  return { exists: true, accountId: acc.id, slotId: conn.slotId,
+  return { exists: true, accountId: acc.id, auto: !!acc.auto,
+    identity: acc.auto ? 'auto' : 'legacy', slotId: conn.slotId,
     rev: profile ? profile.rev : 0, profile: profileView(profile),
     pendingClaims: acc.pendingClaims.filter(c => !c.slotId || c.slotId === conn.slotId) };
 }
@@ -3869,8 +3884,20 @@ function handleAuthRegister(conn, msg) {
   }
   if (econLocked) return conn.sendError('economy-locked',
     'Economia travada: o estado persistido corrompeu e o servidor está em modo fail-closed. Contate o dono do servidor.');
-  if (conn.accountId) return conn.sendError('already-authenticated',
-    'Esta conexão já está autenticada numa conta.');
+  if (conn.accountId) {
+    const bound = getAccount(conn);
+    // v18.3: cliente antigo chama auth-register depois do hello, mas a
+    // identidade automática já existe — responde ok SEM secret/recovery
+    // (nenhum código é mostrado/emitido no fluxo automático).
+    if (bound && bound.auto) {
+      const response = { t: 'auth-ok', opId, ok: true, auto: true,
+        accountId: bound.id, account: accountView(conn) };
+      conn._authCache = { opId, response };
+      return conn.send(response);
+    }
+    return conn.sendError('already-authenticated',
+      'Esta conexão já está autenticada numa conta.');
+  }
   const pid = conn.player.pid;
   if (accountsByPid.has(pid)) return conn.sendError('already-registered',
     'Este pid já tem uma conta. Entre com accountId+secret ou use auth-recover com o código de recuperação.');
@@ -3889,8 +3916,8 @@ function handleAuthRegister(conn, msg) {
   conn.player.accountId = acc.id;
   ledgerAppend(acc.id, conn.slotId, opId, 'auth-register', {}, { pid });
   saveStateNow('auth-register'); // segredo só existe no retorno: persiste já
-  const response = { t: 'auth-ok', opId, accountId: acc.id, secret, recoveryCode,
-    account: accountView(conn) };
+  const response = { t: 'auth-ok', opId, ok: true, auto: false,
+    accountId: acc.id, secret, recoveryCode, account: accountView(conn) };
   conn._authCache = { opId, response };
   conn.send(response);
   console.log(`[conta] registrada ${acc.id} (pid ${pid})`);
@@ -3900,6 +3927,13 @@ function handleAuthRevoke(conn, msg) {
   if (!opId) return conn.sendError('invalid-op', 'auth-revoke precisa de opId válido.');
   const acc = getAccount(conn);
   if (!acc) return conn.sendError('not-authenticated', 'auth-revoke exige conta autenticada.');
+  if (acc.auto) {
+    // conta automática não tem segredo conhecido p/ rotacionar nem emite
+    // um: a identidade é pid+stok do aparelho. No-op ok p/ cliente antigo.
+    audit('info', 'auth-revoke-auto-noop', acc.id, conn.player.pid, '');
+    return conn.send({ t: 'auth-ok', opId, ok: true, auto: true,
+      rotated: false, accountId: acc.id, account: accountView(conn) });
+  }
   if (!ipRateOk(conn.ip, 'auth-revoke', 20, 3600000)) {
     return conn.sendError('rate-limited', 'Rotações demais; aguarde.');
   }
@@ -3938,30 +3972,138 @@ function handleAuthRecover(conn, msg) {
     account: conn.player ? accountView(conn) : undefined,
     guild: guildSnapshot(guildOf(acc.id), acc.id) });
 }
-// Valida accountId/secret do hello. Retorna true se autenticou (ou se não
-// veio credencial nenhuma), false se veio credencial inválida.
+// v18.3 — identidade automática do aparelho (sem fricção, sem códigos):
+//  - credencial legada válida no hello => conta legada (compatibilidade);
+//  - credencial inválida/velha => ignorada com auditoria, SEM fechar 4003,
+//    cai p/ a identidade automática;
+//  - pid com conta vinculada => exige stok válido (token do aparelho);
+//    pid sozinho NUNCA toma a conta (impersonação = 4003);
+//  - pid sem conta => cria conta interna auto:true (secret/recovery
+//    aleatórios DESCONHECIDOS, só hashes, nunca enviados), vincula o pid
+//    e persiste. econLocked (fail-closed) nunca cria conta automática.
+// Trade-off honesto: o token do aparelho É a identidade — perder o
+// aparelho/token = identidade nova (o save local fica intacto e re-sincroniza
+// saneado via profile-auto-sync); quem só sabe o pid não entra na conta.
 function helloAccountAuth(conn, msg) {
   conn.protocol = Number(msg.protocol) === 18 ? 18 : 0;
   conn.slotId = validSlotId(msg.slotId) ? msg.slotId : 'slot1';
   const hasAcc = msg.accountId !== undefined && msg.accountId !== null && msg.accountId !== '';
   const hasSecret = msg.secret !== undefined && msg.secret !== null && msg.secret !== '';
-  if (!hasAcc && !hasSecret) return true;
+  if (!hasAcc && !hasSecret) return;
   if (!ipRateOk(conn.ip, 'auth-hello', envNum('OO_AUTH_HELLO_PER_HOUR', 120), 3600000)) {
-    conn.sendError('rate-limited', 'Tentativas de login demais; aguarde.');
-    conn.close(4003, 'auth-rate-limited');
-    return false;
+    // tentativas demais: nem valida a credencial (anti-brute-force), mas
+    // também não fecha — cai p/ a identidade automática do aparelho.
+    audit('warn', 'auth-hello-rate-fallthrough', null, msg.pid, conn.ip);
+    return;
   }
   const acc = hasAcc && typeof msg.accountId === 'string' ? accounts.get(msg.accountId) : null;
   if (!acc || !hasSecret || !secretMatches(acc.secretHash, msg.secret)) {
-    audit('warn', 'auth-hello-failed', acc ? acc.id : null, msg.pid, conn.ip);
-    conn.send({ t: 'error', code: 'auth-invalid', type: 'auth-invalid',
-      message: 'accountId/secret inválidos. Confira as credenciais ou use auth-recover.' });
-    conn.close(4003, 'auth-invalid');
-    return false;
+    audit('warn', 'auth-hello-failed', acc ? acc.id : null, msg.pid,
+      'credencial invalida ignorada; fallthrough p/ identidade automatica ip=' + conn.ip);
+    return;
   }
   conn.accountId = acc.id;
   if (conn.player) conn.player.accountId = acc.id;
+}
+// Decide a identidade do hello. Retorna false só na impersonação (4003).
+// A criação da conta automática fica pendente até a admissão na sala.
+function resolveDeviceIdentity(conn, msg, pid) {
+  if (conn.accountId) return true;   // legada válida dispensa o stok
+  const boundId = accountsByPid.get(pid);
+  const bound = boundId ? accounts.get(boundId) : null;
+  const knownToken = sessionTokens.get(pid);
+  const stokOk = !!knownToken && tokenMatches(knownToken, msg.stok, now());
+  if ((bound || knownToken) && !stokOk) {
+    audit('warn', 'auto-identity-impersonation', bound ? bound.id : null, pid,
+      'pid vinculado/conhecido sem stok valido ip=' + conn.ip);
+    conn.send({ t: 'error', code: 'session-token-invalid',
+      type: 'session-token-invalid',
+      message: 'Token de sessão inválido ou ausente para este pid. Use o sessionToken do último welcome (campo stok do hello) ou entre com um pid novo.' });
+    conn.close(4003, 'session-token-invalid');
+    return false;
+  }
+  if (bound) { conn.accountId = bound.id; return true; }
+  conn._pendingAutoCreate = true;    // pid novo (ou conhecido só por token)
   return true;
+}
+function finalizeAutoIdentity(conn, msg, pid) {
+  if (!conn._pendingAutoCreate) return;
+  conn._pendingAutoCreate = false;
+  if (conn.accountId) return;
+  if (econLocked) {
+    audit('warn', 'auto-identity-locked', null, pid,
+      'econLocked: nenhuma conta automatica criada (fail-closed)');
+    return;
+  }
+  if (!ipRateOk(conn.ip, 'auto-identity',
+      envNum('OO_AUTO_IDENTITY_PER_HOUR', 300), 3600000)) {
+    audit('warn', 'auto-identity-rate', null, pid, conn.ip);
+    return;   // entra no mundo sem conta; economia pede identidade depois
+  }
+  const wanted = cleanStr(msg && msg.name, 24, '');
+  const acc = { id: newId('acc_', 12), auto: true,
+    secretHash: sha256(genSecret()),
+    recoveryHash: sha256(normRecovery(genRecoveryCode())),
+    createdAt: now(), boundPid: pid, slots: {}, pendingClaims: [],
+    guildId: null, lastSeq: 0,
+    name: wanted && !isFilteredText(wanted) ? wanted : '' };
+  accounts.set(acc.id, acc);
+  accountsByPid.set(pid, acc.id);
+  conn.accountId = acc.id;
+  ledgerAppend(acc.id, conn.slotId, null, 'auto-identity', {}, { pid });
+  audit('info', 'auto-identity-created', acc.id, pid, '');
+  saveStateNow('auto-identity');   // vínculo pid->conta persiste já
+}
+// Grava o perfil migrado saneado (classe/quarentena do sanitizeProfile),
+// credita claims pendentes e responde. Compartilhado entre o import
+// legado estrito e o profile-auto-sync sem fricção (v18.3).
+function storeImportedProfile(conn, acc, slotId, rawProfile, opId, opts) {
+  const kind = opts.kind, fingerprint = opts.fingerprint;
+  const { profile, report } = sanitizeProfile(rawProfile);
+  profile.origin = 'migrated';
+  profile.importedAt = now();
+  profile.migration.fingerprint = fingerprint;
+  profile.migration.importedAt = profile.importedAt;
+  profile.migration.report = report;
+  profile.migration.heldCoins = profile.heldCoins;
+  profile.rev = 1;
+  acc.slots[slotId] = profile;
+  // fingerprint: primeiro dono fica registrado (reuso no auto-sync não
+  // rouba o registro anti-clone da conta original)
+  if (!fingerprints.has(fingerprint) ||
+      fingerprints.get(fingerprint) === acc.id + ':' + slotId) {
+    fingerprints.set(fingerprint, acc.id + ':' + slotId);
+  }
+  // claims pendentes não-creditados deste slot entram agora
+  for (const claim of acc.pendingClaims) {
+    if (!claim.credited && (!claim.slotId || claim.slotId === slotId)) {
+      applyReward(profile, claim.reward);
+      claim.credited = true; claim.slotId = slotId;
+    }
+  }
+  ledgerAppend(acc.id, slotId, opId, kind,
+    { coins: profile.coins }, { level: profile.level, fish: profile.fishBag.length,
+      origin: 'migrated', class: profile.migration.class,
+      competitiveEligible: profile.migration.competitiveEligible,
+      fingerprint, fingerprintReused: !!opts.fingerprintReused,
+      heldCoins: profile.heldCoins,
+      heldFish: profile.heldItems.fish.length,
+      heldUnlocks: profile.heldUnlocks.rods.length +
+        profile.heldUnlocks.boats.length + profile.heldUnlocks.regions.length,
+      reportActions: report.length });
+  audit(profile.migration.class === 'migrated-unverified' ? 'warn' : 'info',
+    kind + '-' + profile.migration.class, acc.id,
+    conn.player.pid, `slot=${slotId} nivel=${profile.level} classe=${profile.migration.class} held=${profile.heldCoins} heldFish=${profile.heldItems.fish.length} ajustes=${report.length}`);
+  const result = { t: opts.resultType, opId, ok: true, slotId,
+    origin: 'migrated', class: profile.migration.class,
+    competitiveEligible: profile.migration.competitiveEligible,
+    migration: profile.migration, fingerprint,
+    rev: profile.rev, profile: profileView(profile) };
+  opStore(acc.id, opId, result);
+  saveStateNow(kind);
+  conn.send(result);
+  console.log(`[conta] perfil importado ${acc.id}/${slotId} nível ${profile.level} (${kind})`);
+  return result;
 }
 function handleProfileImport(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
@@ -3969,10 +4111,10 @@ function handleProfileImport(conn, msg) {
     ok: false, error: code, message });
   if (!opId) return fail('invalid-op', 'profile-import precisa de opId válido.');
   const acc = getAccount(conn);
-  if (!acc) return fail('not-authenticated', 'Importação exige conta autenticada (hello com accountId+secret ou auth-register).');
+  if (!acc) return fail('not-authenticated', 'Importação exige conta (identidade automática do hello ou conta legada).');
   const replay = opReplay(acc.id, opId);
   if (replay) {
-    const profile = acc.slots[conn.slotId];
+    const profile = acc.slots[replay.slotId || conn.slotId];
     return conn.send({ ...replay, replayed: true, profile: profileView(profile),
       rev: profile ? profile.rev : 0 });
   }
@@ -3988,6 +4130,7 @@ function handleProfileImport(conn, msg) {
   }
   // v18.1: fingerprint é calculado AQUI sobre os campos centrais do save
   // bruto (o fingerprint declarado pelo cliente é ignorado p/ anti-clone).
+  // Import legado continua ESTRITO: reuso/near-duplicate recusam.
   const fingerprint = profileFingerprint(msg.profile);
   const owner = fingerprints.get(fingerprint);
   if (owner && owner !== acc.id + ':' + slotId) {
@@ -4004,44 +4147,67 @@ function handleProfileImport(conn, msg) {
       'Este save é quase idêntico a um já migrado para outra conta/slot ' +
       '(anti-clone, mesmo com fingerprint editado). O save local não foi alterado.');
   }
-  const { profile, report } = sanitizeProfile(msg.profile);
-  profile.origin = 'migrated';
-  profile.importedAt = now();
-  profile.migration.fingerprint = fingerprint;
-  profile.migration.importedAt = profile.importedAt;
-  profile.migration.report = report;
-  profile.migration.heldCoins = profile.heldCoins;
-  profile.rev = 1;
-  acc.slots[slotId] = profile;
-  fingerprints.set(fingerprint, acc.id + ':' + slotId);
-  // claims pendentes não-creditados deste slot entram agora
-  for (const claim of acc.pendingClaims) {
-    if (!claim.credited && (!claim.slotId || claim.slotId === slotId)) {
-      applyReward(profile, claim.reward);
-      claim.credited = true; claim.slotId = slotId;
-    }
+  storeImportedProfile(conn, acc, slotId, msg.profile, opId,
+    { kind: 'profile-import', resultType: 'profile-import-result', fingerprint });
+}
+// v18.3 profile-auto-sync {opId, slotId, profile, fingerprint}: caminho
+// sem fricção da identidade automática. Slot já com perfil devolve o
+// perfil do servidor (already:true, NUNCA sobrescreve). Slot vazio
+// importa saneado igual ao profile-import (classe de migração e
+// quarentena valem), mas fingerprint/near-duplicate reusado NÃO bloqueia
+// — só auditoria warn — porque perder o aparelho/token gera identidade
+// nova e o mesmo save local precisa re-sincronizar. Idempotente por opId.
+function handleProfileAutoSync(conn, msg) {
+  const opId = validOpId(msg.opId) ? msg.opId : null;
+  const fail = (code, message) => conn.send({ t: 'profile-auto-sync-result',
+    opId, ok: false, error: code, message });
+  if (!opId) return fail('invalid-op', 'profile-auto-sync precisa de opId válido.');
+  const acc = getAccount(conn);
+  if (!acc) return fail('not-authenticated',
+    'profile-auto-sync exige identidade (hello com identidade automática ou conta legada).');
+  const replay = opReplay(acc.id, opId);
+  if (replay) {
+    const profile = acc.slots[replay.slotId || conn.slotId];
+    return conn.send({ ...replay, replayed: true, profile: profileView(profile),
+      rev: profile ? profile.rev : 0 });
   }
-  ledgerAppend(acc.id, slotId, opId, 'profile-import',
-    { coins: profile.coins }, { level: profile.level, fish: profile.fishBag.length,
-      origin: 'migrated', class: profile.migration.class,
-      competitiveEligible: profile.migration.competitiveEligible,
-      fingerprint, heldCoins: profile.heldCoins,
-      heldFish: profile.heldItems.fish.length,
-      heldUnlocks: profile.heldUnlocks.rods.length +
-        profile.heldUnlocks.boats.length + profile.heldUnlocks.regions.length,
-      reportActions: report.length });
-  audit(profile.migration.class === 'migrated-unverified' ? 'warn' : 'info',
-    'profile-import-' + profile.migration.class, acc.id,
-    conn.player.pid, `slot=${slotId} nivel=${profile.level} classe=${profile.migration.class} held=${profile.heldCoins} heldFish=${profile.heldItems.fish.length} ajustes=${report.length}`);
-  const result = { t: 'profile-import-result', opId, ok: true, slotId,
-    origin: 'migrated', class: profile.migration.class,
-    competitiveEligible: profile.migration.competitiveEligible,
-    migration: profile.migration,
-    rev: profile.rev, profile: profileView(profile) };
-  opStore(acc.id, opId, result);
-  saveStateNow('profile-import');
-  conn.send(result);
-  console.log(`[conta] perfil importado ${acc.id}/${slotId} nível ${profile.level}`);
+  const slotId = validSlotId(msg.slotId) ? msg.slotId : conn.slotId;
+  const existing = acc.slots[slotId];
+  if (existing) {
+    const mig = existing.migration || {};
+    const result = { t: 'profile-auto-sync-result', opId, ok: true,
+      already: true, slotId, origin: existing.origin,
+      class: mig.class || null,
+      competitiveEligible: mig.competitiveEligible,
+      migration: existing.migration, fingerprint: mig.fingerprint || null,
+      rev: existing.rev, profile: profileView(existing) };
+    opStore(acc.id, opId, result);
+    return conn.send(result);
+  }
+  if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
+  if (!msg.profile || typeof msg.profile !== 'object' || Array.isArray(msg.profile)) {
+    return fail('invalid-profile', 'profile deve ser um objeto (save do cliente).');
+  }
+  if (!ipRateOk(conn.ip, 'profile-auto-sync',
+      envNum('OO_PROFILE_AUTO_SYNC_PER_HOUR', 60), 3600000)) {
+    audit('warn', 'profile-auto-sync-rate', acc.id, conn.player.pid, slotId);
+    return fail('rate-limited', 'Sincronizações demais; aguarde.');
+  }
+  const fingerprint = profileFingerprint(msg.profile);
+  const owner = fingerprints.get(fingerprint);
+  const reused = !!(owner && owner !== acc.id + ':' + slotId);
+  if (reused) {
+    audit('warn', 'profile-auto-sync-fingerprint-reuse', acc.id,
+      conn.player.pid, 'mesmo save ja sincronizado em outra conta/slot; importando saneado mesmo assim');
+  }
+  const nearDup = nearDuplicateMigration(msg.profile, acc.id + ':' + slotId);
+  if (nearDup) {
+    audit('warn', 'profile-auto-sync-near-duplicate', acc.id,
+      conn.player.pid, 'save quase identico ja sincronizado (' + nearDup.reason + '); importando saneado mesmo assim');
+  }
+  storeImportedProfile(conn, acc, slotId, msg.profile, opId,
+    { kind: 'profile-auto-sync', resultType: 'profile-auto-sync-result',
+      fingerprint, fingerprintReused: reused || !!nearDup });
 }
 function handleProfileCreateNative(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
@@ -4386,6 +4552,14 @@ function stackAvailable(profile, holds, kind, id) {
   const bag = kind === 'material' ? profile.materials
     : kind === 'potion' ? profile.potions : profile.baits;
   return (bag[id] || 0) - (holds.stacks[kind + ':' + id] || 0);
+}
+// NPCs/suportes de Vertigo: exige presença validada EM Vertigo. Sem
+// state (hasState=false) NÃO passa — antes, não enviar presença furava
+// o gate de lugar das varas de Vertigo (e lamparina/mapa/totem nem gate
+// tinham). Cliente real em Vertigo transmite state ~10Hz.
+function inVertigoPlace(conn) {
+  const p = conn.player;
+  return !!(p && p.hasState && p.vertigo === 1);
 }
 function nearRegion(conn, regionId, slack) {
   const p = conn.player;
@@ -4744,7 +4918,7 @@ function econBuy(conn, profile, payload, debit, holds) {
       if (profile.level < rod.req) throw new EconError('level-required',
         `Vara exige nível ${rod.req}.`);
       if (rod.place === 'vertigo') {
-        if (conn.player.hasState && conn.player.vertigo !== 1) {
+        if (!inVertigoPlace(conn)) {
           throw new EconError('wrong-place', 'Essa vara fica num suporte em Vertigo.');
         }
         if (id === 'vertigem') {
@@ -4774,6 +4948,8 @@ function econBuy(conn, profile, payload, debit, holds) {
       const lamp = CAT.lanterns[id];
       if (!lamp) throw new EconError('unknown-item', 'Lamparina desconhecida.');
       if (lamp.craft) throw new EconError('craft-only', 'Essa lamparina é só por fabricação.');
+      if (!inVertigoPlace(conn)) throw new EconError('wrong-place',
+        'Lamparinas de Vertigo são vendidas em Vertigo.');
       if (profile.vertigoLanterns.includes(id)) throw new EconError('already-owned', 'Você já tem essa lamparina.');
       const d = debit(lamp.price);
       profile.vertigoLanterns.push(id);
@@ -4792,6 +4968,12 @@ function econBuy(conn, profile, payload, debit, holds) {
       return { delta: { coins: d }, result: { cat, id, qty, price } };
     }
     case 'totem': {
+      // Totem de Aurora: vendido exclusivamente pelo NPC em Vertigo,
+      // só à noite (regra do jogo; antes comprava de qualquer lugar/hora).
+      if (!inVertigoPlace(conn)) throw new EconError('wrong-place',
+        'O Totem de Aurora é vendido pelo NPC em Vertigo.');
+      if (!isNightTod(conn.room.tod)) throw new EconError('not-night',
+        'O NPC do Totem de Aurora só vende à noite.');
       const price = 500000 * qty;
       const d = debit(price);
       profile.auroraTotems = clamp(profile.auroraTotems + qty, 0, 999);
@@ -4816,6 +4998,8 @@ function econBuy(conn, profile, payload, debit, holds) {
       return { delta: { coins: d }, result: { cat, id, price: comp.cost } };
     }
     case 'vertigo-map': {
+      if (!inVertigoPlace(conn)) throw new EconError('wrong-place',
+        'O mapa de Vertigo é vendido pelo Escritor Abissal, em Vertigo.');
       if (profile.vertigoMapOwned) throw new EconError('already-owned', 'Você já tem o mapa de Vertigo.');
       const d = debit(250000);
       profile.vertigoMapOwned = true;
@@ -5034,7 +5218,7 @@ function econClaim(conn, profile, payload, holds) {
       }
       const pos = sitePos(id);
       const p = conn.player;
-      if (p.hasState && (p.vertigo === 1 || Math.hypot(p.x - pos.x, p.y - pos.y) > 500)) {
+      if (!p.hasState || p.vertigo === 1 || Math.hypot(p.x - pos.x, p.y - pos.y) > 500) {
         throw new EconError('wrong-place', 'Aproxime-se do local para investigar.');
       }
       if (d.coop) {
@@ -5068,7 +5252,7 @@ function econClaim(conn, profile, payload, holds) {
         'Investigação de hoje já feita.');
       const pos = sitePos(siteId);
       const p = conn.player;
-      if (p.hasState && (p.vertigo === 1 || Math.hypot(p.x - pos.x, p.y - pos.y) > 500)) {
+      if (!p.hasState || p.vertigo === 1 || Math.hypot(p.x - pos.x, p.y - pos.y) > 500) {
         throw new EconError('wrong-place', 'Aproxime-se do local da investigação de hoje.');
       }
       profile.rebirth.dailyInv = { date: today, siteId, done: true };
@@ -5121,7 +5305,7 @@ function econClaim(conn, profile, payload, holds) {
       const map = profile.treasureMaps[idx];
       if (map.state !== 'active') throw new EconError('not-open', 'Abra o mapa antes de cavar.');
       const p = conn.player;
-      if (p.hasState && (p.vertigo === 1 || Math.hypot(p.x - map.x, p.y - map.y) > 220)) {
+      if (!p.hasState || p.vertigo === 1 || Math.hypot(p.x - map.x, p.y - map.y) > 220) {
         throw new EconError('wrong-place', 'Você não está no X do mapa.');
       }
       profile.treasureMaps.splice(idx, 1);
@@ -5164,12 +5348,10 @@ function econClaim(conn, profile, payload, holds) {
           `O segredo dessa ilha só desperta em: ${cond.season} + ${wLabel} + ${cond.period}${cond.aurora ? ' + Aurora Borealis' : ''} (oceano global; o clima local da ilha não conta).`);
       }
       const p = conn.player;
-      if (p.hasState) {
-        const near = secretCandidates(region, id)
-          .some(c => Math.hypot(p.x - c.x, p.y - c.y) <= 220);
-        if (p.vertigo === 1 || !near) {
-          throw new EconError('wrong-place', 'O segredo só brilha de perto.');
-        }
+      const nearSecret = p.hasState && secretCandidates(region, id)
+        .some(c => Math.hypot(p.x - c.x, p.y - c.y) <= 220);
+      if (!nearSecret || p.vertigo === 1) {
+        throw new EconError('wrong-place', 'O segredo só brilha de perto.');
       }
       profile.rebirth.secrets.push(id);
       const reward = { coins: cond.coins, knowledge: cond.knowledge,
@@ -5212,7 +5394,7 @@ function handleEcon(conn, msg) {
   if (!opId) return fail('invalid-op', 'econ precisa de opId válido (idempotência).');
   const acc = getAccount(conn);
   if (!acc) return fail('not-authenticated',
-    'Economia exige conta: auth-register ou hello com accountId+secret.');
+    'Economia exige identidade (hello com identidade automática ou conta legada).');
   const replay = opReplay(acc.id, opId);
   if (replay) {
     const profile = getProfile(conn);
@@ -5222,7 +5404,7 @@ function handleEcon(conn, msg) {
   if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
   const profile = getProfile(conn);
   if (!profile) return fail('no-profile',
-    'Sem perfil neste slot: importe o save (profile-import) primeiro.');
+    'Sem perfil neste slot: sincronize o save (profile-auto-sync) primeiro.');
   if (!checkSeq(acc, msg)) {
     audit('warn', 'econ-stale-seq', acc.id, conn.player.pid, kind);
     return fail('stale-seq', 'seq velho/repetido: operação recusada (anti-replay).');
@@ -5916,7 +6098,7 @@ function handleCatchTicket(conn, msg) {
   }
   if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
   const profile = getProfile(conn);
-  if (!profile) return fail('no-profile', 'Sem perfil neste slot (profile-import primeiro).');
+  if (!profile) return fail('no-profile', 'Sem perfil neste slot (profile-auto-sync primeiro).');
   if (!checkSeq(acc, msg)) return fail('stale-seq', 'seq velho/repetido (anti-replay).');
   const p = conn.player, t = now();
   if (!rateOk(p.rate.catchTicket || (p.rate.catchTicket = []),
@@ -6763,7 +6945,7 @@ function handleAct(conn, msg) {
   if (!acc) return fail('not-authenticated', 'Atividades exigem conta autenticada.');
   if (econLocked) return fail('economy-locked', 'Economia travada (fail-closed).');
   const profile = getProfile(conn);
-  if (!profile) return fail('no-profile', 'Sem perfil neste slot (profile-import primeiro).');
+  if (!profile) return fail('no-profile', 'Sem perfil neste slot (profile-auto-sync primeiro).');
   if (opId) {
     const replay = opReplay(acc.id, opId);
     if (replay) return conn.send({ ...replay, replayed: true });
@@ -7949,7 +8131,7 @@ if (require.main === module) {
 }
 
 module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORIGINS,
-                   PROTOCOL, CAPS, CAT, accounts, guilds, actSummary, sanitizeProfile,
+                   PROTOCOL, CAPS, CAT, accounts, accountsByPid, guilds, actSummary, sanitizeProfile,
                    verifyLedgerChain, dailySiteId, sitePos, profileFingerprint,
                    migrationEvidence, classifyMigration, nearDuplicateMigration,
                    catchTickets, activeTicketByAccount, analyzeCatchSamples,

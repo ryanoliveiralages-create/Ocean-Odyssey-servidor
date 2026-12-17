@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v18.2.0)
+# Ocean Odyssey — Servidor Multiplayer (v18.3.0)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -24,6 +24,19 @@ autoritativa** (o servidor manda o roteiro do minigame, o cliente transmite
 a barra e o servidor replaya p/ decidir captura/fuga/perfect), troca
 **só** entre perfis autoritativos e **restore externo** do snapshot no
 boot + lock de instância única.
+
+Na **v18.3.0** (sem fricção): **identidade automática do aparelho** —
+hello sem conta cria conta interna vinculada ao `pid` (sem mostrar
+código nenhum; reconexão é `pid`+`stok`), credencial legada válida
+continua entrando na conta antiga, credencial inválida não fecha mais
+a conexão (cai p/ a identidade automática) e **`profile-auto-sync`**
+sincroniza o save sem bloquear por fingerprint reusado (slot ocupado
+devolve o perfil do servidor, nunca sobrescreve). Auditoria de Vertigo
+online corrigiu gates de lugar furáveis sem presença (varas de Vertigo,
+lamparina, mapa, totem só em Vertigo à noite, claims de
+segredo/local) e catch legado contradizendo a presença. Detalhe e
+trade-off de segurança em `NOTAS_v18.3.md`. **Cliente e servidor
+precisam atualizar juntos** (v18.3 + 18.3.0).
 
 Na **v18.2.0** (Segredos do Oceano): o resgate de segredo de região
 (`claim {source:'secret'}`) é validado contra as **condições do oceano
@@ -247,6 +260,7 @@ Todas opcionais — sem nenhuma, valem os números do jogo. Veja `.env.example`.
 | `OO_BACKUP_KEEP` | `10` | Gerações do snapshot mantidas (principal + `.bak1`…). |
 | `OO_MAX_PAYLOAD_KB` | `256` | Teto por mensagem WebSocket (import de perfil é grande). |
 | `OO_AUTH_REGISTER_PER_HOUR` / `OO_AUTH_RECOVER_PER_HOUR` / `OO_AUTH_HELLO_PER_HOUR` | `30` / `10` / `120` | Limites de auth por IP. |
+| `OO_AUTO_IDENTITY_PER_HOUR` / `OO_PROFILE_AUTO_SYNC_PER_HOUR` | `300` / `60` | v18.3: teto de contas automáticas criadas e de auto-syncs (import) por IP/hora. |
 | `OO_ECON_PER_MINUTE` / `OO_TICKET_PER_MINUTE` | `120` / `30` | Limites de economia/tickets por conta. |
 | `OO_TICKET_TTL_SEC` | `120` | Validade do ticket de captura. |
 | `OO_CATCH_SCHEDULE_WINDOW_MS` | `3500` | v18.1.1: lookahead da agenda de pesca revelada ao cliente (janela). |
@@ -584,18 +598,28 @@ v17.2 — mundo, chat, presença, trocas em escrow e validação de captura
 declarada. **Solo e broker público não passam por este servidor** e seguem
 não-autoritativos (o cliente rotula o modo).
 
-**Conta.** Depois do `hello`, `{t:'auth-register', opId}` cria a conta e
-devolve **uma única vez** `{t:'auth-ok', opId, accountId, secret,
-recoveryCode}` — guarde os dois no cliente; o servidor só guarda **hashes**
-(SHA-256, comparação `timingSafeEqual`) e nunca loga segredo. Login é o
-`hello` com `accountId+secret` (errado = `auth-invalid` + close 4003; o
-token de sessão legado continua rotacionando). `{t:'auth-revoke', opId}`
-troca o segredo (o antigo morre na hora); `{t:'auth-recover', accountId,
-recoveryCode}` **antes** do hello emite segredo+código novos e revoga os
-antigos. Perder segredo **e** código de recuperação = perder a conta (não há
-e-mail/senha). Replay do mesmo `opId` de registro na mesma conexão devolve a
-mesma resposta; após restart, o segredo não pode ser reexibido (use o código
-de recuperação). Um `pid` já vinculado a uma conta não registra outra.
+**Conta (v18.3, sem fricção).** O hello já resolve a identidade:
+pid sem conta cria **conta automática** interna (`auto:true`, vinculada
+ao pid, secret/recovery aleatórios desconhecidos — só hashes, nunca
+enviados); pid com conta vinculada exige `stok` válido (pid sozinho
+não toma conta de ninguém; impersonação = `session-token-invalid` +
+close 4003); hello com `accountId`+`secret` **legado válido** usa a
+conta/perfil existentes e dispensa o stok; credencial inválida/velha é
+ignorada com auditoria e cai p/ a identidade automática (**não fecha
+mais 4003**). O `welcome.account` traz `{exists, auto, identity:
+'auto'|'legacy', accountId, slotId, rev, profile, pendingClaims}`.
+`{t:'auth-register', opId}` em conta automática responde
+`{t:'auth-ok', opId, ok:true, auto:true, accountId, account}` **sem**
+secret/recovery (cliente antigo não quebra); só cria conta legada com
+códigos se ainda não houver conta vinculada (ex.: `econLocked` no
+hello). `{t:'auth-revoke', opId}` em conta automática é no-op ok sem
+segredo; em conta legada troca o segredo (o antigo morre na hora).
+`{t:'auth-recover', accountId, recoveryCode}` **antes** do hello emite
+segredo+código novos p/ conta legada e revoga os antigos. Trade-off
+honesto: **o token do aparelho é a identidade** — perder
+aparelho/token = identidade nova (save local intacto re-sincroniza via
+`profile-auto-sync`; ver `NOTAS_v18.3.md`). `econLocked` nunca cria
+conta automática (fail-closed).
 
 **Perfil autoritativo** por `(accountId, slotId)`:
 `{rev, coins, xp, level, fishBag:[{uid,fishId,rarity,mutation,weight,value,
@@ -609,7 +633,13 @@ stats, achievements, titles, progressFlags, cooldowns, importedAt}`.
 vez** por conta+slot como perfil **`origin:'migrated'`**, com saneamento
 duro + **relatório de migração** (ver §8.3: caps, `heldCoins`, fingerprint
 calculado no servidor, `migration-reused` p/ o mesmo save em outra
-conta/slot). `{t:'profile-create-native', opId, slotId}` cria o perfil
+conta/slot). `{t:'profile-auto-sync', opId, slotId, profile, fingerprint}` (v18.3)
+é o caminho sem fricção: slot ocupado devolve o perfil do servidor
+(`already:true`, nunca sobrescreve); slot vazio importa saneado igual
+ao import (classe/quarentena valem), mas fingerprint/near-duplicate
+reusado **não bloqueia** (só auditoria warn); idempotente por `opId`;
+resposta `profile-auto-sync-result` com `profile`/`rev`/`class`.
+`{t:'profile-create-native', opId, slotId}` cria o perfil
 inicial **`origin:'native'`** num slot vazio (idempotente por `opId`; slot
 ocupado = erro). `profileView` sempre traz `origin` + `migration{status,
 fingerprint, importedAt, report, heldCoins}`. `progressFlags`/`cooldowns`
@@ -931,7 +961,7 @@ humanidade.
 ### Health check
 
 `GET /` (ou `/health`) → `{"ok":true,"service":"ocean-odyssey-server",
-"version":"18.2.0","protocol":18,"caps":[...],"rooms":N,"players":M,`
+"version":"18.3.0","protocol":18,"caps":[...],"rooms":N,"players":M,`
 `"online":X,"reconnecting":Y,"connections":C,"accounts":A,"guilds":G,`
 `"econLocked":bool,"persistence":{"enabled":true,"schema":2,"generation":N,`
 `"econLocked":bool,"accounts":A,"guilds":G,"lastSaveAt":epochMs|null,`
