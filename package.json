@@ -1,5 +1,5 @@
 {
-  "description": "Servidor autoritativo multiplayer do Ocean Odyssey (Node.js, zero depend\u00eancias)",
+  "description": "Servidor autoritativo multiplayer do Ocean Odyssey (Node.js, zero dependências)",
   "engines": {
     "node": ">=18"
   },
@@ -11,5 +11,5 @@
     "start": "node server.js",
     "test": "node test/server.test.js"
   },
-  "version": "18.2.0"
+  "version": "18.2.1"
 }

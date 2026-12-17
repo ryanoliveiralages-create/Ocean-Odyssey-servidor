@@ -26,7 +26,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.2.0';
+const VERSION = '18.2.1';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -4490,9 +4490,17 @@ function econApply(conn, profile, kind, payload) {
         ? payload.rarities.filter(r => RARITIES.has(r)).slice(0, 11) : [];
       if (!rarities.length) throw new EconError('invalid-payload',
         'sell-bulk precisa de rarities (lista de raridades).');
+      // v18.2.1: raridades VERMELHAS (guardar) nunca vendem, mesmo se
+      // vierem também em rarities (bug da Relíquia vendida). keepRarities
+      // tem prioridade absoluta sobre rarities.
+      if (payload.keepRarities !== undefined &&
+          (!Array.isArray(payload.keepRarities) ||
+           payload.keepRarities.some(r => !RARITIES.has(r))))
+        throw new EconError('invalid-payload', 'keepRarities inválido.');
+      const keepRarities = new Set(payload.keepRarities || []);
       let coins = 0, count = 0;
       profile.fishBag = profile.fishBag.filter(f => {
-        if (rarities.includes(f.rarity) && !f.fav && !holds.uids.has(f.uid) &&
+        if (rarities.includes(f.rarity) && !keepRarities.has(f.rarity) && !f.fav && !holds.uids.has(f.uid) &&
             !profile.aquarium.includes(f.uid)) {
           coins += f.value; count++; return false;
         }
@@ -4774,6 +4782,9 @@ function econBuy(conn, profile, payload, debit, holds) {
     case 'bait': case 'potion': {
       const item = cat === 'bait' ? CAT.baits[id] : CAT.potions[id];
       if (!item) throw new EconError('unknown-item', 'Item desconhecido.');
+      // v18.2.1: poções são exclusivas do Merlin (Caverna Cristalina).
+      if (cat === 'potion' && !nearRegion(conn, 'cristalina')) throw new EconError('wrong-place',
+        'Poções só com o Merlin, na Caverna Cristalina.');
       const price = (cat === 'bait' ? item.price : item.cost) * qty;
       const d = debit(price);
       const bag = cat === 'bait' ? profile.baits : profile.potions;
@@ -4828,6 +4839,9 @@ function econBuy(conn, profile, payload, debit, holds) {
       if (parts.length !== 3) throw new EconError('invalid-payload',
         'buy merchant: id deve ser "<regiao>:<kind>:<itemId>".');
       const [region, itemKind, itemId] = parts;
+      // v18.2.1: Irmãos Comerciantes não vendem poções (só o Merlin).
+      if (itemKind === 'potion') throw new EconError('wrong-place',
+        'Poções só com o Merlin, na Caverna Cristalina.');
       const stock = CAT.merchant[region] || [];
       const entry = stock.find(e => e[0] === itemKind && e[1] === itemId);
       if (!entry) throw new EconError('unknown-item', 'Item fora do estoque desse comerciante.');
@@ -5002,6 +5016,19 @@ function econClaim(conn, profile, payload, holds) {
     case 'site': {
       const d = CAT.discoveries[id];
       if (!d) throw new EconError('unknown-site', 'Local desconhecido.');
+      // v18.2.1: local de desvendar só existe nas condições do oceano
+      // global da ilha (mesmas do segredo); fora, servidor recusa.
+      {
+        const cond = SECRET_CONDITIONS[d.region];
+        const room = conn.room;
+        const period = isNightTod(room.tod) ? 'noite' : 'dia';
+        if (cond && (seasonNow() !== cond.season || room.weather !== cond.weather ||
+            period !== cond.period || (cond.aurora && !room.aurora))) {
+          const wLabel = cond.weather === 'Ensolarado' ? 'Limpo' : cond.weather;
+          throw new EconError('wrong-conditions',
+            `Esse local só aparece em: ${cond.season} + ${wLabel} + ${cond.period}${cond.aurora ? ' + Aurora Borealis' : ''} (oceano global).`);
+        }
+      }
       if (profile.rebirth.discoveries.includes(id)) {
         throw new EconError('already-claimed', 'Descoberta já registrada.');
       }

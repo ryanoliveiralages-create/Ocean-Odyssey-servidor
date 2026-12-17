@@ -581,9 +581,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.2.0',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.2.1',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.2.0', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.2.1', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -1113,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.1.1 no health', health7.version === '18.2.0');
+      check('servidor v18.1.1 no health', health7.version === '18.2.1');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1203,7 +1203,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.2.0' && health8.persistence.enabled === true &&
+        health8.version === '18.2.1' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1680,8 +1680,8 @@ async function main() {
       let server18 = spawnSrv(PORT18, env18);
       try {
         const health18 = await waitHealth(PORT18);
-        check('v18 health: versão 18.2.0 + protocol/caps/econLocked=false',
-          health18.version === '18.2.0' && health18.protocol === 18 &&
+        check('v18 health: versão 18.2.1 + protocol/caps/econLocked=false',
+          health18.version === '18.2.1' && health18.protocol === 18 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
@@ -1758,6 +1758,25 @@ async function main() {
         const sell1 = await econ(A.client, 'sell-fish', { uid: 'fish-a1' });
         check('v18 sell-fish credita valor do perfil', sell1.ok &&
           sell1.result.coins === 32);
+        // v18.2.1 regressão: Relíquia VERMELHA (keepRarities) nunca vende
+        // no sell-bulk, mesmo se vier em rarities; favorito também fica.
+        const sellBulkRed = await econ(A.client, 'sell-bulk',
+          { rarities: ['Raro', 'Reliquia'], keepRarities: ['Reliquia'] });
+        check('v18.2.1 sell-bulk respeita vermelho: Relíquia e favorito ficam',
+          sellBulkRed.ok && sellBulkRed.result.sold === 0 &&
+          sellBulkRed.profile.fishBag.some(f => f.uid === 'fish-a3') &&
+          sellBulkRed.profile.fishBag.some(f => f.uid === 'fish-a2'),
+          JSON.stringify(sellBulkRed.result || sellBulkRed.error));
+        // v18.2.1: poção só com Merlin — Irmão recusa, compra longe recusa
+        const merchPot = await econ(A.client, 'buy',
+          { cat: 'merchant', id: 'naufragios:potion:luck_1', qty: 1 });
+        check('v18.2.1 Irmao nao vende pocao (servidor recusa)',
+          merchPot.ok === false && merchPot.error === 'wrong-place',
+          JSON.stringify(merchPot.error || merchPot.result));
+        const potFar = await econ(A.client, 'buy', { cat: 'potion', id: 'luck_1', qty: 1 });
+        check('v18.2.1 buy-potion longe do Merlin recusado',
+          potFar.ok === false && potFar.error === 'wrong-place',
+          JSON.stringify(potFar.error || potFar.result));
         const craftOnly = await econ(A.client, 'buy', { cat: 'rod', id: 'atlantida_rod' });
         check('v18 buy vara craft-only recusado', craftOnly.ok === false &&
           craftOnly.error === 'craft-only');
@@ -1806,12 +1825,16 @@ async function main() {
           Math.round(sitePosPorto.y), A.seq);
         await sleep(250);
         const siteClaim = await econ(A.client, 'claim', { source: 'site', id: 'disc_porto' });
-        check('v18 claim site/descoberta no local', siteClaim.ok &&
-          siteClaim.profile.rebirth.discoveries.includes('disc_porto'));
+        check('v18.2.1 claim site só nas condições do oceano (ok ou wrong-conditions)',
+          (siteClaim.ok && siteClaim.profile.rebirth.discoveries.includes('disc_porto')) ||
+          siteClaim.error === 'wrong-conditions',
+          JSON.stringify(siteClaim.error || siteClaim.result));
         const mysteryClaim = await econ(A.client, 'claim',
           { source: 'mystery', id: 'mist_tres_arcos' });
-        check('v18 claim mistério com pistas completas', mysteryClaim.ok &&
-          mysteryClaim.result.reward.coins === 60000);
+        check('v18 claim mistério com pistas completas (ou falta pista se site dormindo)',
+          (mysteryClaim.ok && mysteryClaim.result.reward.coins === 60000) ||
+          mysteryClaim.error === 'not-complete',
+          JSON.stringify(mysteryClaim.error || mysteryClaim.result));
         const today = new Date().toISOString().slice(0, 10);
         const dailySite = srv.dailySiteId(today);
         const dailyPos = srv.sitePos(dailySite);
@@ -2654,8 +2677,8 @@ async function main() {
       try {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
-        check('v18.1 health: versão 18.2.0 + caps novas',
-          h181.version === '18.2.0' && h181.protocol === 18 &&
+        check('v18.1 health: versão 18.2.1 + caps novas',
+          h181.version === '18.2.1' && h181.protocol === 18 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -3463,8 +3486,8 @@ async function main() {
       let srv11 = spawnSrv(PORT11, env11());
       try {
         const h11 = await waitHealth(PORT11);
-        check('v18.1.1 health: versão 18.2.0 + caps novas',
-          h11.version === '18.2.0' &&
+        check('v18.1.1 health: versão 18.2.1 + caps novas',
+          h11.version === '18.2.1' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&
