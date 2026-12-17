@@ -253,8 +253,8 @@ async function main() {
     OO_START_TOD: '21', OO_GHOSTBAG_CYCLE_SEC: '1800', OO_GHOSTBAG_ACTIVE_SEC: '0' });
   try {
     const health = await waitHealth(PORT);
-    check('health 18.3.0 + caps auto-identity/profile-auto-sync',
-      health.version === '18.3.0' && health.caps.includes('auto-identity') &&
+    check('health 18.3.1 + caps auto-identity/profile-auto-sync',
+      health.version === '18.3.1' && health.caps.includes('auto-identity') &&
       health.caps.includes('profile-auto-sync') && health.econLocked === false);
 
     // ---------- legado: hello válido dispensa stok, perfil preservado

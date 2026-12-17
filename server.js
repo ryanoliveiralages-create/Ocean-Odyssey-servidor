@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.3.0)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.3.1)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,7 +26,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.3.0';
+const VERSION = '18.3.1';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -5636,24 +5636,35 @@ function makeCatchSession(ticketId, roll, rodId, startedAt, ticketExpiresAt) {
   const mult = CFG.catchSessionRateMult;
   const barWidth = Math.round(clamp(0.36 - rank * 0.02 + (tier - 1) * 0.025,
     0.13, 0.44) * 1000) / 1000;
-  const progRate = Math.round(clamp(0.46 - rank * 0.028 + (tier - 1) * 0.035,
-    0.15, 0.62) * mult * 1000) / 1000;
-  const decayRate = Math.round(clamp(0.16 + rank * 0.018, 0.16, 0.34) *
+  // v18.3.1: taxas IGUAIS às do solo (antes 0,43–0,62/s = 3–10x o solo,
+  // o minigame online disparava a 99% em ~2s). Solo: progSpeed base
+  // 0,165 x 0,82 x fator de raridade; decay 0,09 + diff x 0,03.
+  const DIFF = [0.55, 0.85, 1.15, 1.48, 1.82, 2.20, 2.65, 3.10, 3.55, 3.95, 4.35];
+  const diff = DIFF[Math.min(rank, DIFF.length - 1)];
+  const rarityFactor = Math.max(0.18, 1 / (1 + Math.max(0, diff - 0.85) * 0.75));
+  const progRate = Math.round(clamp(0.165 * 0.82 * rarityFactor *
+    (1 + (tier - 1) * 0.06), 0.03, 0.22) * mult * 1000) / 1000;
+  const decayRate = Math.round(clamp(0.09 + diff * 0.03, 0.09, 0.24) *
     Math.min(mult, 4) * 1000) / 1000;
   const initialProgress = 0.2;
   const maxDurationMs = rank >= 8 ? 60000 : 45000;
   const minDurationMs = Math.ceil((1 - initialProgress) / progRate * 1000 * 0.85);
-  const springK = 14 + rank * 5;
-  const damping = Math.round(2 * Math.sqrt(springK) * 0.72 * 100) / 100;
-  const maxVel = Math.round((0.55 + rank * 0.16) * 100) / 100;
+  // v18.3.1: física igual à do solo (antes mola 14–59 e vel. até 2,0: o
+  // peixe do replay voava, divergia da tela e a captura nunca confirmava).
+  const MOTION = [0.35, 0.55, 0.8, 1.05, 1.35, 1.7, 4.0, 5.2, 6.6, 8.4, 10.0];
+  const motion = MOTION[Math.min(rank, MOTION.length - 1)];
+  const springK = Math.round((2.2 + motion * 1.6) * 100) / 100;
+  const damping = 3.8;
+  const maxVel = Math.round((0.22 + motion * 0.16) * 100) / 100;
   const seed = crypto.randomBytes(4).readUInt32LE(0);
   const rng = mulberry32(seed);
   const schedule = [{ atMs: 0, target: 0.5 }];
   let at = 0, target = 0.5;
-  const baseInterval = clamp(1100 - rank * 70, 450, 1100);
+  const baseInterval = clamp(1450 / (0.45 + motion * 0.55), 450, 2000);
+  const swing = Math.min(0.5, 0.08 + motion * 0.09);
   while (at < maxDurationMs) {
     at += Math.round(baseInterval * (0.7 + rng() * 0.6));
-    target = clamp(target + (rng() * 2 - 1) * (0.35 + rank * 0.05), 0.07, 0.93);
+    target = clamp(target + (rng() * 2 - 1) * swing, 0.07, 0.93);
     const entry = { atMs: at, target: Math.round(target * 1000) / 1000 };
     // Corte do Tridente de Atlântida: 25% por movimento do peixe, nunca no
     // início; +6% de progresso e atordoa 0,35s (regra do cliente).
@@ -5890,7 +5901,7 @@ function replayCatchSession(session, samples) {
   if (!Array.isArray(samples) || samples.length < 3) {
     out.reason = 'no-progress-stream'; return out;
   }
-  if (samples[0].elapsedMs > 600) { out.reason = 'stream-late-start'; return out; }
+  if (samples[0].elapsedMs > 3000) { out.reason = 'stream-late-start'; return out; }
   for (let i = 1; i < samples.length; i++) {
     if (samples[i].elapsedMs - samples[i - 1].elapsedMs > 700) {
       out.reason = 'stream-gap'; return out;
@@ -5913,7 +5924,10 @@ function replayCatchSession(session, samples) {
     return a.barPos + (b.barPos - a.barPos) * f;
   };
   const stepMs = 10;
-  for (let ms = 0; ms <= untilMs; ms += stepMs) {
+  // v18.3.1: integra a partir da 1ª amostra (intro da fisgada não conta
+  // progresso nem movimento: peixe e barra começam centrados no minigame)
+  const startMs = Math.max(0, samples[0].elapsedMs || 0);
+  for (let ms = startMs; ms <= untilMs; ms += stepMs) {
     while (schedIdx < session.schedule.length - 1 &&
            session.schedule[schedIdx + 1].atMs <= ms) schedIdx++;
     const entry = session.schedule[schedIdx];
@@ -5930,17 +5944,18 @@ function replayCatchSession(session, samples) {
       fishPos = clamp(fishPos + fishVel * dt, 0, 1);
     }
     const inZone = Math.abs(barAt(ms) - fishPos) <= session.barWidth / 2;
-    if (ms > 300 && !inZone) perfect = false;
+    if (ms > startMs + 300 && !inZone) perfect = false;
     progress += (inZone ? session.progRate : -session.decayRate) * stepMs / 1000;
     progress = clamp(progress, 0, 1);
     if (progress > maxProgress) maxProgress = progress;
     out.progress = Math.round(progress * 1000) / 1000;
     out.durationMs = ms;
-    if (progress >= 1) {
+    // v18.3.1: tolerância de discretização tela x replay (99,6% x 100%)
+    if (progress >= 0.985) {
       out.outcome = 'caught'; out.perfect = perfect; return out;
     }
-    if (progress <= 0 && ms > 300 &&
-        (maxProgress > session.initialProgress + 0.01 || ms >= 2500)) {
+    if (progress <= 0 && ms > startMs + 300 &&
+        (maxProgress > session.initialProgress + 0.01 || ms >= startMs + 2500)) {
       out.outcome = 'escaped'; out.reason = 'progress-empty'; return out;
     }
     if (ms >= session.maxDurationMs) {
@@ -6001,19 +6016,11 @@ function handleCatchProgress(conn, msg) {
     return reject('seq-not-monotonic', 'amostra fora de ordem seq ' + seq,
       { detailKind: 'out-of-order-sample' });
   }
-  if (last && seq > last.seq + 1) {
-    return reject('seq-gap',
-      `seq ${seq} pula o esperado ${last.seq + 1}; reenvie a partir dele`,
-      { detailKind: 'seq-gap' });
-  }
-  if (!last && seq > 1) {
-    return reject('seq-gap', 'primeira amostra deve ter seq 0 ou 1',
-      { detailKind: 'seq-gap' });
-  }
-  if (last && elapsedMs === last.elapsedMs) {
-    return reject('elapsed-not-monotonic', 'elapsedMs duplicado ' + elapsedMs,
-      { detailKind: 'duplicate-sample' });
-  }
+  // v18.3.1: gap de seq é aceito (amostra perdida/recusada não pode travar
+  // a pesca inteira em loop de incompleto); o replay valida tempo/progresso.
+  if (last && seq > last.seq + 1) ticket.seqGaps = (ticket.seqGaps || 0) + 1;
+  // v18.3.1: elapsedMs igual ao anterior é aceito (relógio arredondado);
+  // recusar quebrava a sequência e gerava loop de incompleto.
   if (last && elapsedMs < last.elapsedMs) {
     return reject('elapsed-not-monotonic',
       'elapsedMs fora de ordem ' + elapsedMs,
@@ -6029,7 +6036,9 @@ function handleCatchProgress(conn, msg) {
     return reject('elapsed-ahead-of-server',
       `elapsedMs ${elapsedMs} > servidor ${serverElapsed}`);
   }
-  if (elapsedMs < serverElapsed - 8000) {
+  // v18.3.1: relógio das amostras é o do minigame (intro/espera não contam);
+  // atraso em relação ao servidor não é trapaça — o replay decide.
+  if (elapsedMs < serverElapsed - (session.maxDurationMs + 30000)) {
     return reject('elapsed-behind-server',
       `elapsedMs ${elapsedMs} << servidor ${serverElapsed}`);
   }
@@ -6357,11 +6366,16 @@ function handleCatchClaim(conn, msg) {
     replayResult = { outcome: 'line-break', perfect: false, progress: null,
       durationMs: serverElapsed, reason: 'predetermined-weight' };
   } else {
-    if (serverElapsed < session.minDurationMs) {
-      return incomplete('min-duration', null,
+    replayResult = replayCatchSession(session, ticket.samples || []);
+    // v18.3.1: fuga legítima (progresso zerou) não espera minDuration —
+    // antes o claim de fuga voltava incompleto e o minigame retomava
+    // sozinho por dezenas de segundos. Captura rápida demais continua
+    // incompleta (anti-cheat).
+    if (serverElapsed < session.minDurationMs &&
+        replayResult.outcome !== 'escaped') {
+      return incomplete('min-duration', replayResult.progress,
         { retryAfterMs: session.minDurationMs - serverElapsed });
     }
-    replayResult = replayCatchSession(session, ticket.samples || []);
     const analysis = analyzeCatchSamples(ticket);
     replayResult.antiCheat = analysis;
     if (analysis.flags.length) {

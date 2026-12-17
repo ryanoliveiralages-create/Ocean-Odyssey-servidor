@@ -581,9 +581,9 @@ async function main() {
     check('leave definitivo gera player-leave imediato', Date.now() - t0 < 900, (Date.now() - t0) + 'ms');
 
     const health2 = JSON.parse((await httpGet('/')).body);
-    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.3.0',
+    check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.3.1',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.3.0', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.3.1', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -1113,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.3.0 no health', health7.version === '18.3.0');
+      check('servidor v18.3.1 no health', health7.version === '18.3.1');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1203,7 +1203,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.3.0' && health8.persistence.enabled === true &&
+        health8.version === '18.3.1' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1651,7 +1651,7 @@ async function main() {
           if (mode !== 'escape' && progress >= 1 &&
               elapsed >= s.minDurationMs + 180) break;
           if (ticket.lineBreak && elapsed >= s.minDurationMs + 80) break;
-          if (elapsed > 20000) break;
+          if (elapsed > 45000) break;
           await sleep(40);
         }
         Object.assign(st, { seq, fishPos, fishVel, progress, barPos, stunUntil });
@@ -1680,8 +1680,8 @@ async function main() {
       let server18 = spawnSrv(PORT18, env18);
       try {
         const health18 = await waitHealth(PORT18);
-        check('v18 health: versão 18.3.0 + protocol/caps/econLocked=false',
-          health18.version === '18.3.0' && health18.protocol === 18 &&
+        check('v18 health: versão 18.3.1 + protocol/caps/econLocked=false',
+          health18.version === '18.3.1' && health18.protocol === 18 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
@@ -2650,7 +2650,7 @@ async function main() {
           if (mode !== 'escape' && progress >= 1 &&
               elapsed >= s.minDurationMs + 180) break;
           if (mode === 'escape' && elapsed > 1000 && progress <= 0.01) break;
-          if (elapsed > 20000) break;
+          if (elapsed > 45000) break;
           await sleep(40);
         }
         Object.assign(st, { seq, fishPos, fishVel, progress, barPos, stunUntil });
@@ -2687,8 +2687,8 @@ async function main() {
       try {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
-        check('v18.1 health: versão 18.3.0 + caps novas',
-          h181.version === '18.3.0' && h181.protocol === 18 &&
+        check('v18.1 health: versão 18.3.1 + caps novas',
+          h181.version === '18.3.1' && h181.protocol === 18 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -2860,7 +2860,7 @@ async function main() {
         check('v18.1 ticket incompleto não consumido; stream real captura',
           claimReal.ok === true && claimReal.outcome === 'caught' &&
           claimReal.fish && typeof claimReal.perfect === 'boolean' &&
-          claimReal.replay && claimReal.replay.progress >= 1);
+          claimReal.replay && claimReal.replay.progress >= 0.985);
         const fishCount1 = (await sync181(fisher)).profile.fishBag.length;
         const claimReuse = await claim181(fisher, tkImm.ticketId);
         check('v18.1 ticket reusado (novo opId): ticket-used, sem 2ª recompensa',
@@ -2900,8 +2900,10 @@ async function main() {
         // amostra recusada NÃO consome seq: o esperado continua 2 (seq-gap)
         fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 4,
           elapsedMs: 999999, barPos: 0.1 });
+        // v18.3.1: gap de seq não trava mais; elapsed absurdo continua recusado
         const gapRes = await fisher.client.waitFor(
-          m => m.t === 'catch-progress-result' && m.error === 'seq-gap' &&
+          m => m.t === 'catch-progress-result' &&
+            (m.error === 'elapsed-out-of-range' || m.error === 'elapsed-ahead-of-server') &&
             m.ticketId === tkTp.ticketId,
           6000, 'seq gap');
         fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 2,
@@ -3478,7 +3480,7 @@ async function main() {
               elapsed >= s.minDurationMs + 180 &&
               elapsed >= (o.minElapsedMs || 0)) break;
           if (o.mode === 'escape' && elapsed > 1000 && progress <= 0.01) break;
-          if (elapsed > 20000) break;
+          if (elapsed > 45000) break;
           await sleep(40);
         }
         Object.assign(st, { seq, fishPos, fishVel, progress, barPos, stunUntil });
@@ -3503,8 +3505,8 @@ async function main() {
       let srv11 = spawnSrv(PORT11, env11());
       try {
         const h11 = await waitHealth(PORT11);
-        check('v18.1.1 health: versão 18.3.0 + caps novas',
-          h11.version === '18.3.0' &&
+        check('v18.1.1 health: versão 18.3.1 + caps novas',
+          h11.version === '18.3.1' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&
@@ -3820,27 +3822,23 @@ async function main() {
           tkSim2.activeTicket && tkSim2.activeTicket.ticketId === tkSim.ticketId &&
           !!tkSim2.activeTicket.resume);
 
-        // pesca 7: seq gap/duplicado/fora de ordem
+        // pesca 7: seq gap aceito (v18.3.1, não trava a pesca);
+        // duplicado/fora de ordem continua recusado
         fisher11.client.send({ t: 'catch-progress', ticketId: tkSim.ticketId,
-          seq: 5, elapsedMs: 0, barPos: 0.5 });
-        const gap11 = await fisher11.client.waitFor(
-          m => m.t === 'catch-progress-result' && m.error === 'seq-gap' &&
-            m.ticketId === tkSim.ticketId, 6000, 'gap1811');
-        fisher11.client.send({ t: 'catch-progress', ticketId: tkSim.ticketId,
-          seq: 0, elapsedMs: 0, barPos: 0.5,
+          seq: 5, elapsedMs: 0, barPos: 0.5,
           challengeId: tkSim.session.challenge.id });
         await sleep(120);
         fisher11.client.send({ t: 'catch-progress', ticketId: tkSim.ticketId,
-          seq: 0, elapsedMs: 50, barPos: 0.5 });
+          seq: 5, elapsedMs: 50, barPos: 0.5 });
         const dup11 = await fisher11.client.waitFor(
           m => m.t === 'catch-progress-result' &&
             m.detailKind === 'duplicate-sample' &&
             m.ticketId === tkSim.ticketId, 6000, 'dup1811');
         const stSim = await status11(fisher11, tkSim.ticketId);
-        check('v18.1.1 pesca 7: seq-gap/duplicado recusados, status resume nextSeq',
-          gap11.ok === false && dup11.ok === false &&
+        check('v18.3.1 pesca 7: seq-gap aceito, duplicado recusado, status resume nextSeq',
+          dup11.ok === false &&
           stSim.ok && stSim.state === 'streaming' &&
-          stSim.resume.nextSeq === 1 && stSim.resume.samples === 1 &&
+          stSim.resume.nextSeq === 6 && stSim.resume.samples === 1 &&
           !!stSim.session && !!stSim.session.challenge);
 
         // pesca 8: cancel idempotente + claim depois + ticket novo

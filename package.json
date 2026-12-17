@@ -12,5 +12,5 @@
     "test": "node test/server.test.js",
     "test:v18.3": "node test/v18.3.test.js"
   },
-  "version": "18.3.0"
+  "version": "18.3.1"
 }
