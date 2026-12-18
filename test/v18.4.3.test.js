@@ -1,9 +1,9 @@
 'use strict';
 /*
- * Teste v18.4.3 — confirmação em segundo plano: novo ticket com claim
+ * Teste v18.4.4 — confirmação em segundo plano: novo ticket com claim
  * anterior pendente (incomplete+claimAttempted), peixe creditado 1x,
  * reserva de isca, ticket ativo sem claim continua bloqueando.
- * Cliente real: tests/browser-background.js. Standalone: node test/v18.4.3.test.js
+ * Cliente real: tests/browser-background.js. Standalone: node test/v18.4.4.test.js
  * Cliente (checagens estáticas): OO_CLIENT_HTML ou ../index.html
  */
 process.env.OO_STATE_FILE = 'off';
@@ -155,7 +155,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.3',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.4',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -317,12 +317,12 @@ function previewMatches(tk, cl) {
 
 
 function unitTests() {
-  console.log('\n— v18.4.3 unit: versão/cliente estático —');
-  check('versão 18.4.3/protocolo 19', srv.VERSION === '18.4.3' &&
-    srv.PROTOCOL === 19 && srv.REQUIRED_CLIENT_VERSION === '18.4.3');
+  console.log('\n— v18.4.4 unit: versão/cliente estático —');
+  check('versão 18.4.4/protocolo 19', srv.VERSION === '18.4.4' &&
+    srv.PROTOCOL === 19 && srv.REQUIRED_CLIENT_VERSION === '18.4.4');
   const candidates = [process.env.OO_CLIENT_HTML,
     path.join(__dirname, '..', 'index.html'),
-    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.3.html')]
+    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.4.html')]
     .filter(Boolean);
   const file = candidates.find(f => fs.existsSync(f));
   if (!file) { skip('checagens do cliente', 'HTML não encontrado'); return; }
@@ -334,8 +334,8 @@ function unitTests() {
     cli.includes('_v18EnsureConfirmedFish'));
   check('cliente: desfecho roteado por ticket (fundo não é descartado)',
     cli.includes('_v18FindCatchTicket(msgTicketId)'));
-  check('cliente: versão 18.4.3 + protocolo 19 + visual imediato preservado',
-    cli.includes('Ocean Odyssey v18.4.3') && cli.includes('protocol: 19') &&
+  check('cliente: versão 18.4.4 + protocolo 19 + visual imediato preservado',
+    cli.includes('Ocean Odyssey v18.4.4') && cli.includes('protocol: 19') &&
     cli.includes('_v18ShowPendingCatchVisual(ticket)'));
   const notifyLines = cli.split('\n').filter(l => l.includes('this.notify('));
   const tech = notifyLines.filter(l =>
@@ -353,7 +353,7 @@ async function integration() {
   const proc = spawnSrv(PORT, env);
   try {
     const h = await waitHealth(PORT);
-    check('health 18.4.3/protocolo 19/cap background', h.version === '18.4.3' &&
+    check('health 18.4.4/protocolo 19/cap background', h.version === '18.4.4' &&
       h.protocol === 19 && h.caps.includes('catch-background-confirm') &&
       h.caps.includes('catch-visual-preview'));
     const fisher = await join(PORT, 'fisher1843');
@@ -366,7 +366,7 @@ async function integration() {
     const sync1 = await autoSync(fisher, prof);
     check('auto-sync ok', sync1.ok);
 
-    console.log('\n— v18.4.3: ticket ativo SEM claim continua bloqueando —');
+    console.log('\n— v18.4.4: ticket ativo SEM claim continua bloqueando —');
     let tkA = null;
     for (let i = 0; i < 8 && !tkA; i++) {
       const tk = await ticket(fisher);
@@ -379,7 +379,7 @@ async function integration() {
       !!tkA && !blocked.ok && blocked.error === 'ticket-active',
       JSON.stringify(blocked.error));
 
-    console.log('\n— v18.4.3: claim pendente (incomplete) libera novo arremesso —');
+    console.log('\n— v18.4.4: claim pendente (incomplete) libera novo arremesso —');
     // claim cedo demais -> incomplete + claimAttempted (fundo)
     await stream(fisher, tkA, { stopAfterMs: 300 });
     const early = await claim(fisher, tkA.ticketId);
@@ -427,7 +427,7 @@ async function integration() {
       bagAfterB - bagAfterA === (clB.outcome === 'caught' ? (clB.copies || 1) : 0),
       JSON.stringify(clB && clB.outcome));
 
-    console.log('\n— v18.4.3: consecutivas com fundo + rejeição sem item falso —');
+    console.log('\n— v18.4.4: consecutivas com fundo + rejeição sem item falso —');
     let consec = 0;
     for (let i = 0; i < 30 && consec < 10; i++) {
       const r = await catchOnce(fisher);
@@ -448,7 +448,7 @@ async function integration() {
     check('rejeição definitiva sem item falso',
       rejOk && (await syncProfile(fisher)).fishBag.length === bagBeforeRej);
 
-    console.log('\n— v18.4.3: regressão barcos —');
+    console.log('\n— v18.4.4: regressão barcos —');
     const rep = await econ(fisher, 'repair-boat', { boatId: 'jangada', points: 5 });
     check('barco/casco/reparo intactos', rep.ok && rep.result.hullAfter === 85,
       JSON.stringify(rep.result));
@@ -460,7 +460,7 @@ async function integration() {
 
 (async () => {
   const watchdog = setTimeout(() => {
-    console.error('WATCHDOG: teste v18.4.3 travou');
+    console.error('WATCHDOG: teste v18.4.4 travou');
     process.exit(2);
   }, 240000);
   try {

@@ -583,7 +583,7 @@ async function main() {
     const health2 = JSON.parse((await httpGet('/')).body);
     check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.3.1',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.4.3', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.4.4', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -1113,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.3.1 no health', health7.version === '18.4.3');
+      check('servidor v18.3.1 no health', health7.version === '18.4.4');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1203,7 +1203,7 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.4.3' && health8.persistence.enabled === true &&
+        health8.version === '18.4.4' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
@@ -1681,7 +1681,7 @@ async function main() {
       try {
         const health18 = await waitHealth(PORT18);
         check('v18 health: versão 18.3.1 + protocol/caps/econLocked=false',
-          health18.version === '18.4.3' && health18.protocol === 19 &&
+          health18.version === '18.4.4' && health18.protocol === 19 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
@@ -2691,7 +2691,7 @@ async function main() {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
         check('v18.1 health: versão 18.3.1 + caps novas',
-          h181.version === '18.4.3' && h181.protocol === 19 &&
+          h181.version === '18.4.4' && h181.protocol === 19 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -3509,7 +3509,7 @@ async function main() {
       try {
         const h11 = await waitHealth(PORT11);
         check('v18.1.1 health: versão 18.3.1 + caps novas',
-          h11.version === '18.4.3' &&
+          h11.version === '18.4.4' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&

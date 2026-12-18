@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v18.4.3)
+# Ocean Odyssey — Servidor Multiplayer (v18.4.4)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -44,6 +44,16 @@ health e **compatibilidade exigindo cliente v18.4.0/protocolo 19** (hello
 antigo recebe `protocol-outdated` e fecha; legado sem `protocol` continua
 só presença). Detalhe em `NOTAS_v18.4.0.md`. **Cliente e servidor precisam
 atualizar juntos** (v18.4.0 + 18.4.0).
+
+Na **v18.4.4** (recast rápido igual ao offline, protocolo 19): terminar
+uma captura e arremessar de novo na hora não perde mais o peixe por
+rejeição transitória do ticket — o cliente repete o pedido em silêncio
+(mesmo `opId`, presença fresca antes, superfície e Vertigo), isca sem
+estoque livre (reservada pela confirmação anterior) vira pescaria sem
+isca em vez de `bait-not-owned`, e a persistência pós-ticket/claim é
+assíncrona coalescida (não trava o event loop no recast). Detalhe em
+`NOTAS_v18.4.4.md`. **Cliente e servidor atualizam juntos**
+(v18.4.4 + 18.4.4).
 
 Na **v18.4.3** (confirmação em segundo plano, protocolo 19): minigame
 encerrado + claim enviado libera a vara no mesmo instante — novo ticket

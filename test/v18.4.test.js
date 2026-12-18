@@ -134,10 +134,10 @@ function unitTests() {
     check('extração: FISH_BEHAVIOR idêntico (famílias)', behDiffs.length === 0, behDiffs.join(','));
   }
   check('catálogo: 218 espécies', srv.SPECIES.length === 218, srv.SPECIES.length);
-  check('versão/protocolo', srv.VERSION === '18.4.3' && srv.PROTOCOL === 19 &&
-    srv.REQUIRED_CLIENT_VERSION === '18.4.3');
-  check('clientVersionOk', srv.clientVersionOk('18.4.3') &&
-    srv.clientVersionOk('18.4.3') && srv.clientVersionOk('19.0.0') &&
+  check('versão/protocolo', srv.VERSION === '18.4.4' && srv.PROTOCOL === 19 &&
+    srv.REQUIRED_CLIENT_VERSION === '18.4.4');
+  check('clientVersionOk', srv.clientVersionOk('18.4.4') &&
+    srv.clientVersionOk('18.4.4') && srv.clientVersionOk('19.0.0') &&
     !srv.clientVersionOk('18.3.1') && !srv.clientVersionOk('lixo') &&
     srv.clientVersionOk(undefined));
 
@@ -603,7 +603,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.3',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.4',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -749,8 +749,8 @@ async function integration() {
   try {
     const h = await waitHealth(PORT);
     check('health v18.4: versão/protocolo/métricas/persistência honesta',
-      h.version === '18.4.3' && h.protocol === 19 &&
-      h.requiredClientVersion === '18.4.3' && h.metrics &&
+      h.version === '18.4.4' && h.protocol === 19 &&
+      h.requiredClientVersion === '18.4.4' && h.metrics &&
       h.persistence.mode === 'configured-file' && h.persistence.durable === true &&
       h.caps.includes('single-math-model') && h.caps.includes('boat-hull-authoritative'));
 
@@ -762,7 +762,7 @@ async function integration() {
       const code = await c.waitClose(4000);
       check('protocol 18 recusado com erro claro (required 19/v18.4.2) e fecha',
         err.code === 'protocol-outdated' && err.requiredProtocol === 19 &&
-        err.requiredClientVersion === '18.4.3' && code === 4002,
+        err.requiredClientVersion === '18.4.4' && code === 4002,
         JSON.stringify(err) + ' code=' + code);
       c.destroy();
     }
@@ -786,7 +786,7 @@ async function integration() {
     }
     const fisher = await join(PORT, 'fisher184');
     check('welcome: versão/protocolo/sessionGen/serverNow',
-      fisher.welcome.version === '18.4.3' && fisher.welcome.protocol === 19 &&
+      fisher.welcome.version === '18.4.4' && fisher.welcome.protocol === 19 &&
       fisher.welcome.sessionGen >= 1 && typeof fisher.welcome.serverNow === 'number');
     const profBase = { coins: 20000, level: 30, xp: 0,
       ownedRods: ['improvisada', 'madeira'], equippedRod: 'madeira',

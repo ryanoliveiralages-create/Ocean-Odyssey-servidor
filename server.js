@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.3)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.4)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,8 +26,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.4.3';
-const REQUIRED_CLIENT_VERSION = '18.4.3';
+const VERSION = '18.4.4';
+const REQUIRED_CLIENT_VERSION = '18.4.4';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -1337,11 +1337,63 @@ function saveStateNow(reason) { return saveStateV18(reason); }
 // (200ms) DEPOIS do envio; shutdown e o salvamento periódico cobrem o
 // restante. O estado em memória já é o autoritativo no ato da resposta.
 let _saveSoonTimer = null;
+let _saveAsyncRunning = false;
+let _saveAsyncDirty = false;
+let _saveAsyncReason = 'soon';
+// v18.4.4: a persistência pós-ticket/claim é ASSÍNCRONA e coalescida.
+// Antes, cada captura disparava (200ms depois) serialização + checksum
+// + rotação de 9 backups + fsync SÍNCRONOS do estado inteiro: no Render
+// isso travava o event loop bem na hora do recast rápido, atrasando o
+// ticket/claim seguinte ("até carregar alguma coisa"). Agora a escrita
+// roda fora do caminho da pesca; saves são serializados (um por vez,
+// geração mais nova sempre por último) e o shutdown continua síncrono.
+async function saveStateAsync(reason) {
+  if (!CFG.stateEnabled) return false;
+  if (_saveAsyncRunning) { _saveAsyncDirty = true; _saveAsyncReason = reason || _saveAsyncReason; return true; }
+  _saveAsyncRunning = true;
+  try {
+    do {
+      _saveAsyncDirty = false;
+      stateGeneration++;
+      const payload = snapshotPayloadV18();
+      const payloadJson = JSON.stringify(payload);
+      const body = '{"schema":2,"version":' + JSON.stringify(VERSION) +
+        ',"generation":' + stateGeneration + ',"savedAt":' + now() +
+        ',"checksum":"' + sha256(payloadJson) + '","payload":' +
+        payloadJson + '}';
+      const dir = path.dirname(CFG.stateFile);
+      await fs.promises.mkdir(dir, { recursive: true });
+      const keep = Math.max(1, envNum('OO_BACKUP_KEEP', 10));
+      for (let i = keep - 1; i >= 1; i--) {
+        const src = i === 1 ? CFG.stateFile : CFG.stateFile + '.bak' + (i - 1);
+        const dst = CFG.stateFile + '.bak' + i;
+        try { await fs.promises.rename(src, dst); } catch (e) { /* best-effort */ }
+      }
+      const tmp = CFG.stateFile + '.tmp-' + process.pid + '-' +
+        crypto.randomBytes(4).toString('hex');
+      const fh = await fs.promises.open(tmp, 'w', 0o600);
+      try { await fh.writeFile(body); await fh.sync(); }
+      finally { await fh.close(); }
+      await fs.promises.rename(tmp, CFG.stateFile);
+      persistence.lastSaveAt = now();
+      persistence.lastError = null;
+      if (CFG.stateWebhookUrl) postStateWebhook(body);
+    } while (_saveAsyncDirty);
+    return true;
+  } catch (e) {
+    persistence.lastError = e.message;
+    console.error('[persistência] falha ao salvar (' + reason + '):', e.message);
+    return false;
+  } finally {
+    _saveAsyncRunning = false;
+  }
+}
 function saveStateSoon(reason) {
-  if (_saveSoonTimer) return;
+  if (_saveSoonTimer) { _saveAsyncReason = reason || _saveAsyncReason; return; }
+  _saveAsyncReason = reason || 'soon';
   _saveSoonTimer = setTimeout(() => {
     _saveSoonTimer = null;
-    try { saveStateNow(reason || 'soon'); } catch (e) { /* logado dentro */ }
+    saveStateAsync(_saveAsyncReason).catch(() => {});
   }, 200);
   if (_saveSoonTimer.unref) _saveSoonTimer.unref();
 }
@@ -2859,7 +2911,7 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   'migration-classes', 'migration-quarantine', 'profile-revalidate',
   'catch-ticket-states', 'catch-cancel', 'catch-status',
   'catch-schedule-window', 'catch-challenge',
-  'catch-instant-confirm', 'catch-gap-conservative', 'catch-visual-preview', 'catch-background-confirm', 'competitive-eligibility',
+  'catch-instant-confirm', 'catch-gap-conservative', 'catch-visual-preview', 'catch-background-confirm', 'catch-rapid-recast', 'competitive-eligibility',
   // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
   'auto-identity', 'profile-auto-sync',
   // v18.4: modelo matemático único, máquina de estados, casco autoritativo,
@@ -6875,17 +6927,25 @@ function handleCatchTicket(conn, msg) {
     audit('warn', 'ticket-rod-not-owned', acc.id, p.pid, rodId);
     return fail('rod-not-owned', 'Vara não possuída neste perfil.');
   }
-  const baitId = typeof msg.baitId === 'string' ? msg.baitId : (profile.equippedBait || '');
+  let baitId = typeof msg.baitId === 'string' ? msg.baitId : (profile.equippedBait || '');
   // isca reservada pelas confirmações em segundo plano (consumo no claim):
   // sem isso, 1 isca renderia 2 pescarias enquanto o ack não chega.
   const baitReserved = baitId ? [...catchTickets.values()].filter(x =>
     x.accountId === acc.id && x.slotId === conn.slotId && x.baitId === baitId
     && (x.state === 'claim_pending'
       || (x.state === 'incomplete' && x.claimAttempted === true))).length : 0;
+  // v18.4.4: isca sem estoque livre (reservada pela confirmação anterior
+  // no recast rápido, ou estoque velho no cliente) NÃO perde o peixe:
+  // a pescaria segue sem isca, sem bônus — 1 isca nunca rende 2, e a
+  // fisgada nunca morre por causa da confirmação em segundo plano.
+  let baitDowngraded = false;
   if (baitId && (!CAT.baits[baitId] ||
       stackAvailable(profile, tradeHoldsFor(acc.id, conn.slotId), 'bait', baitId)
         - baitReserved < 1)) {
-    return fail('bait-not-owned', 'Isca não possuída/sem estoque livre neste perfil.');
+    audit('info', 'ticket-bait-downgraded', acc.id, p.pid,
+      baitId + ' reserved=' + baitReserved);
+    baitId = '';
+    baitDowngraded = true;
   }
   const profileEnchant = profile.rodEnchants[rodId] || '';
   const enchantId = typeof msg.enchantId === 'string' ? msg.enchantId : profileEnchant;
@@ -6973,7 +7033,7 @@ function handleCatchTicket(conn, msg) {
     ticketState: ticket.state, eventId: ticket.eventId,
     lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
     sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: true,
-    rarity: ticket.rarity, shape,
+    rarity: ticket.rarity, shape, baitId, baitDowngraded,
     preview: catchPreview(ticket),
     lineBreak: ticket.lineBreak, expiresAt: ticket.expiresAt,
     session: publicCatchSession(ticket, 0),

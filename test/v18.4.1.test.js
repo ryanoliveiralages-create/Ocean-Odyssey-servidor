@@ -156,7 +156,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.3',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.4',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -293,8 +293,8 @@ async function catchFlow(acct, over) {
 
 function unitTests() {
   console.log('\n— v18.4.2 unit: gap/pausa/cliente —');
-  check('versão/protocolo 19', srv.VERSION === '18.4.3' && srv.PROTOCOL === 19 &&
-    srv.REQUIRED_CLIENT_VERSION === '18.4.3');
+  check('versão/protocolo 19', srv.VERSION === '18.4.4' && srv.PROTOCOL === 19 &&
+    srv.REQUIRED_CLIENT_VERSION === '18.4.4');
   const sess = srv.makeCatchSession('t-1841',
     { fish: { id: 'fish_3', rarity: 'Comum' } }, 'madeira',
     Date.now(), Date.now() + 120000, {});
@@ -319,7 +319,7 @@ function unitTests() {
   // cliente estático
   const candidates = [process.env.OO_CLIENT_HTML,
     path.join(__dirname, '..', 'index.html'),
-    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.3.html')]
+    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.4.html')]
     .filter(Boolean);
   const file = candidates.find(f => fs.existsSync(f));
   if (!file) { skip('checagens do cliente', 'HTML não encontrado'); return; }
@@ -338,8 +338,8 @@ function unitTests() {
   check('cliente: pré-stream 50ms + relógio sem salto na retomada',
     cli.includes('pré-stream a 50ms') &&
     cli.includes('o relógio das amostras NUNCA salta'));
-  check('cliente: versão 18.4.3 + protocolo 19',
-    cli.includes('Ocean Odyssey v18.4.3') && cli.includes('protocol: 19'));
+  check('cliente: versão 18.4.4 + protocolo 19',
+    cli.includes('Ocean Odyssey v18.4.4') && cli.includes('protocol: 19'));
 }
 
 async function timedClaim(acct, ticketId, over) {
@@ -371,7 +371,7 @@ async function integration() {
   const proc = spawnSrv(PORT, env);
   try {
     const h = await waitHealth(PORT);
-    check('health 18.4.2/protocolo 19/caps instant', h.version === '18.4.3' &&
+    check('health 18.4.2/protocolo 19/caps instant', h.version === '18.4.4' &&
       h.protocol === 19 && h.caps.includes('catch-instant-confirm') &&
       h.caps.includes('catch-gap-conservative'));
     const fisher = await join(PORT, 'fisher1841');
