@@ -12,7 +12,8 @@
     "test": "node test/server.test.js",
     "test:v18.3": "node test/v18.3.test.js",
     "test:v18.4": "node test/v18.4.test.js",
-    "test:all": "node test/server.test.js && node test/v18.3.test.js && node test/v18.4.test.js"
+    "test:all": "node test/server.test.js && node test/v18.3.test.js && node test/v18.4.test.js && node test/v18.4.1.test.js",
+    "test:v18.4.1": "node test/v18.4.1.test.js"
   },
-  "version": "18.4.0"
+  "version": "18.4.1"
 }

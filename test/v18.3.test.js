@@ -254,7 +254,7 @@ async function main() {
   try {
     const health = await waitHealth(PORT);
     check('health 18.3.1 + caps auto-identity/profile-auto-sync',
-      health.version === '18.4.0' && health.caps.includes('auto-identity') &&
+      health.version === '18.4.1' && health.caps.includes('auto-identity') &&
       health.caps.includes('profile-auto-sync') && health.econLocked === false);
 
     // ---------- legado: hello válido dispensa stok, perfil preservado

@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.0)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.1)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,8 +26,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.4.0';
-const REQUIRED_CLIENT_VERSION = '18.4.0';
+const VERSION = '18.4.1';
+const REQUIRED_CLIENT_VERSION = '18.4.1';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -1332,6 +1332,19 @@ function snapshotState() {
     savedAt: now(), checksum: sha256(JSON.stringify(payload)), payload };
 }
 function saveStateNow(reason) { return saveStateV18(reason); }
+// v18.4.1 confirmação instantânea: a resposta da pesca NUNCA espera o
+// fsync/rotação de backups. A persistência é agendada e coalescida
+// (200ms) DEPOIS do envio; shutdown e o salvamento periódico cobrem o
+// restante. O estado em memória já é o autoritativo no ato da resposta.
+let _saveSoonTimer = null;
+function saveStateSoon(reason) {
+  if (_saveSoonTimer) return;
+  _saveSoonTimer = setTimeout(() => {
+    _saveSoonTimer = null;
+    try { saveStateNow(reason || 'soon'); } catch (e) { /* logado dentro */ }
+  }, 200);
+  if (_saveSoonTimer.unref) _saveSoonTimer.unref();
+}
 const numOr = (v, def) => Number.isFinite(Number(v)) ? Number(v) : def;
 function restoreRoom(raw, savedAt, t) {
   if (!raw || typeof raw !== 'object' || !ROOM_RE.test(raw.id || '')) return;
@@ -2845,7 +2858,8 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   // v18.1.1
   'migration-classes', 'migration-quarantine', 'profile-revalidate',
   'catch-ticket-states', 'catch-cancel', 'catch-status',
-  'catch-schedule-window', 'catch-challenge', 'competitive-eligibility',
+  'catch-schedule-window', 'catch-challenge',
+  'catch-instant-confirm', 'catch-gap-conservative', 'competitive-eligibility',
   // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
   'auto-identity', 'profile-auto-sync',
   // v18.4: modelo matemático único, máquina de estados, casco autoritativo,
@@ -6205,7 +6219,13 @@ function ticketLastSample(ticket) {
 // retomar sem adivinhar — sem mudança retroativa do que já foi aceito.
 function ticketResume(ticket) {
   const last = ticketLastSample(ticket);
-  const serverElapsedMs = ticket.session
+  // v18.4.1: sessionTimeMs é o tempo CONFIRMADO do minigame (última
+  // amostra aceita), NÃO o relógio de parede desde o ticket. O cliente
+  // nasce o relógio no minigame (após a intro de 1s); devolver o tempo
+  // de parede fazia a retomada saltar ~1s e criar um gap contíguo
+  // >700ms = stream-gap irrecuperável numa transmissão válida.
+  const serverElapsedMs = last ? last.elapsedMs : 0;
+  const serverWallElapsedMs = ticket.session
     ? Math.max(0, now() - ticket.session.startedAt) : null;
   const terminal = TICKET_TERMINAL_STATES.has(ticket.state);
   return {
@@ -6217,7 +6237,7 @@ function ticketResume(ticket) {
     samples: (ticket.samples || []).length,
     lastElapsedMs: last ? last.elapsedMs : null,
     sessionTimeMs: serverElapsedMs,
-    serverElapsedMs,
+    serverElapsedMs, serverWallElapsedMs,
     serverNow: now(),
     expiresAt: ticket.expiresAt,
     sessionExpiresAt: ticket.session ? ticket.session.expiresAt : null,
@@ -6267,7 +6287,7 @@ function expireTicketIfDue(ticket, t) {
   if (t > ticket.expiresAt || sessionExpired) {
     ticket.outcome = 'expired';
     setTicketState(ticket, 'expired', sessionExpired ? 'session-expired' : 'ticket-ttl');
-    saveStateNow('catch-expired');
+    saveStateSoon('catch-expired');
     return true;
   }
   return false;
@@ -6319,6 +6339,10 @@ function publicCatchSession(ticket, elapsedMs) {
     resFactor: session.resFactor, resilience: session.resilience,
     flashMult: session.flashMult, centerBurst: session.centerBurst,
     progSpeed: session.progSpeed, control: session.control,
+    sessionTimeMs: ticketLastSample(ticket)
+      ? ticketLastSample(ticket).elapsedMs : 0,
+    lastSeq: ticketLastSample(ticket) ? ticketLastSample(ticket).seq : null,
+    nextSeq: ticketLastSample(ticket) ? ticketLastSample(ticket).seq + 1 : 0,
     serverNow: now(),
   };
 }
@@ -6342,7 +6366,10 @@ function ticketView(ticket, includeSession) {
 }
 function pushCatchWindow(ticket, force) {
   if (!ticket.session || !TICKET_ACTIVE_STATES.has(ticket.state)) return;
-  const elapsed = Math.max(0, now() - ticket.session.startedAt);
+  // v18.4.1: janela/desafio pelo tempo confirmado do minigame (amostras),
+  // não pelo relógio de parede do ticket (intro+latência revelavam cedo).
+  const _lastSm = ticketLastSample(ticket);
+  const elapsed = _lastSm ? _lastSm.elapsedMs : 0;
   const toMs = elapsed + CFG.catchScheduleWindowMs;
   const prev = ticket.revealedUntilMs || 0;
   const challenge = currentChallenge(ticket.session, elapsed);
@@ -6468,19 +6495,36 @@ function replayCatchSession(session, samples) {
     out.reason = 'no-progress-stream'; return out;
   }
   const sorted = [...samples].sort((a, b) => a.seq - b.seq);
-  if (sorted[0].elapsedMs > 3000) {
-    out.reason = 'stream-late-start'; out.recoverable = false; return out;
+  // v18.4.1 stream-gap: lacuna com seq FALTANDO continua incompleta
+  // recuperável (reenvio do buffer preenche). Lacuna com seq CONTÍGUA
+  // (pausa/jank/minimizar/relógio) NÃO rejeita mais: é um intervalo sem
+  // trajetória conhecida, tratado de forma conservadora e determinística
+  // no replay — sem ganho de progresso, com decay, perfect perdido. O
+  // jogador nunca ganha pelo trecho que o servidor não viu.
+  out.gaps = [];
+  out.streamComplete = true;
+  if (sorted[0].elapsedMs > 700) {
+    out.gaps.push({ fromSeq: null, toSeq: sorted[0].seq, fromMs: 0,
+      toMs: sorted[0].elapsedMs, dtMs: sorted[0].elapsedMs,
+      missingSeqs: 0, lateStart: true });
   }
   for (let i = 1; i < sorted.length; i++) {
     const dtMs = sorted[i].elapsedMs - sorted[i - 1].elapsedMs;
-    if (dtMs > 700) {
+    const missingSeqs = sorted[i].seq - sorted[i - 1].seq - 1;
+    if (missingSeqs > 0 && dtMs > 700) {
       out.reason = 'stream-gap';
       out.gap = { fromSeq: sorted[i - 1].seq, toSeq: sorted[i].seq,
         fromMs: sorted[i - 1].elapsedMs, toMs: sorted[i].elapsedMs, dtMs,
-        missingSeqs: sorted[i].seq - sorted[i - 1].seq - 1 };
-      // só é recuperável se há amostras faltando p/ reenviar do buffer
-      out.recoverable = out.gap.missingSeqs > 0;
+        missingSeqs };
+      out.recoverable = true;
+      out.streamComplete = false;
       return out;
+    }
+    if (missingSeqs > 0) out.streamComplete = false;
+    if (dtMs > 700) {
+      out.gaps.push({ fromSeq: sorted[i - 1].seq, toSeq: sorted[i].seq,
+        fromMs: sorted[i - 1].elapsedMs, toMs: sorted[i].elapsedMs, dtMs,
+        missingSeqs: 0 });
     }
   }
   const untilMs = Math.min(sorted[sorted.length - 1].elapsedMs,
@@ -6500,7 +6544,8 @@ function replayCatchSession(session, samples) {
     return a.barPos + (b.barPos - a.barPos) * f;
   };
   const stepMs = 5;
-  const startMs = Math.max(0, sorted[0].elapsedMs || 0);
+  const startMs = 0;
+  const inGap = ms => out.gaps.some(g => ms > g.fromMs && ms < g.toMs);
   for (let ms = startMs; ms <= untilMs; ms += stepMs) {
     while (schedIdx < session.schedule.length - 1 &&
            session.schedule[schedIdx + 1].atMs <= ms) schedIdx++;
@@ -6532,7 +6577,9 @@ function replayCatchSession(session, samples) {
     } else fishVel = 0;
     const barPos = barAt(ms);
     const halfW = session.barWidth / 2;
-    const inZone = Math.abs(barPos - fishPos) <= halfW;
+    const gapNow = inGap(ms);
+    if (gapNow) perfect = false;
+    const inZone = !gapNow && Math.abs(barPos - fishPos) <= halfW;
     if (!inZone) perfect = false;
     if (inZone) {
       const center = session.centerBurst > 1 &&
@@ -6896,8 +6943,8 @@ function handleCatchTicket(conn, msg) {
   ticket.lastChallengeSentId = response.session.challenge
     ? response.session.challenge.id : null;
   opStore(acc.id, opId, response);
-  saveStateNow('catch-ticket'); // ticket persistido: restart não cria fantasma
   conn.send(response);
+  saveStateSoon('catch-ticket'); // persiste logo após responder
 }
 function advanceContractsCatch(profile, fish, mutation, copies, regionId) {
   const dc = ensureDailyContracts(profile);
@@ -7046,8 +7093,9 @@ function handleCatchClaim(conn, msg) {
         'sem recompensa. Pesque de novo.',
       profile: profileView(profile), rev: profile.rev, ...(extra || {}) };
     opStore(acc.id, opId, response);
-    saveStateNow('catch-rejected');
-    return conn.send(response);
+    conn.send(response);
+    saveStateSoon('catch-rejected');
+    return;
   };
   let outcome, replayResult;
   if (ticket.lineBreak) {
@@ -7065,15 +7113,17 @@ function handleCatchClaim(conn, msg) {
       durationMs: serverElapsed, reason: 'predetermined-weight' };
   } else {
     replayResult = replayCatchSession(session, ticket.samples || []);
-    // v18.3.1: fuga legítima (progresso zerou) não espera minDuration —
-    // antes o claim de fuga voltava incompleto e o minigame retomava
-    // sozinho por dezenas de segundos. Captura rápida demais continua
-    // incompleta (anti-cheat).
-    if (serverElapsed < session.minDurationMs &&
+    ticket.lastReplayProgress = replayResult.progress;
+    // v18.4.1: duração mínima pelo tempo CONFIRMADO do minigame (última
+    // amostra), não pelo relógio de parede do ticket (intro+latência).
+    const confirmedMs = ticketLastSample(ticket)
+      ? ticketLastSample(ticket).elapsedMs : 0;
+    if (confirmedMs < session.minDurationMs &&
         replayResult.outcome !== 'escaped' &&
-        replayResult.recoverable !== false) {
+        replayResult.reason !== 'challenge-missing') {
+      // ainda pode estar no minigame: incompleto curto e recuperável
       return incomplete('min-duration', replayResult.progress,
-        { retryAfterMs: session.minDurationMs - serverElapsed,
+        { retryAfterMs: Math.max(50, session.minDurationMs - confirmedMs),
           replay: replayResult });
     }
     const analysis = analyzeCatchSamples(ticket);
@@ -7087,8 +7137,17 @@ function handleCatchClaim(conn, msg) {
         return rejected(replayResult.reason, replayResult.progress,
           { antiCheat: analysis, replay: replayResult });
       }
-      return incomplete(replayResult.reason, replayResult.progress,
-        { antiCheat: analysis, replay: replayResult });
+      // v18.4.1: stream completo e duração cumprida, mas o replay não
+      // chegou a 98,5% = fuga terminal determinística. Nunca devolve
+      // incompleto p/ o cliente reabrir o minigame com % herdada.
+      if (replayResult.reason === 'progress-incomplete' &&
+          replayResult.streamComplete !== false) {
+        replayResult.outcome = 'escaped';
+        replayResult.reason = 'progress-incomplete';
+      } else {
+        return incomplete(replayResult.reason, replayResult.progress,
+          { antiCheat: analysis, replay: replayResult });
+      }
     }
     if (analysis.missingChallenges.length) {
       // recuperável só se há amostras faltando que possam trazer o eco
@@ -7131,8 +7190,9 @@ function handleCatchClaim(conn, msg) {
       perfect: false, replay: replayResult,
       profile: profileView(profile), rev: profile.rev };
     opStore(acc.id, opId, response);
-    saveStateNow('catch-claim');
-    return conn.send(response);
+    conn.send(response);
+    saveStateSoon('catch-claim');
+    return;
   }
   const sp = SPECIES_BY_ID.get(ticket.fishId);
   const mut = ticket.mutation;
@@ -7285,8 +7345,8 @@ function handleCatchClaim(conn, msg) {
     replay: replayResult,
     huntUntil: profile.huntUntil, profile: profileView(profile), rev: profile.rev };
   opStore(acc.id, opId, response);
-  saveStateNow('catch-claim');
   conn.send(response);
+  saveStateSoon('catch-claim');
 }
 
 // v18.1.1 catch-cancel: cancela o ticket ativo sem recompensa (isca e
@@ -7334,7 +7394,9 @@ function handleCatchCancel(conn, msg) {
       alreadyCancelled: true, outcome: 'cancelled',
       resume, serverNow: now() };
     if (opId) opStore(acc.id, opId, result);
-    return conn.send(result);
+    conn.send(result);
+    saveStateSoon('catch-cancel');
+    return;
   }
   if (!TICKET_ACTIVE_STATES.has(ticket.state)) {
     return fail(ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
@@ -7359,8 +7421,8 @@ function handleCatchCancel(conn, msg) {
     alreadyCancelled: false, outcome: 'cancelled',
     resume, serverNow: now() };
   if (opId) opStore(acc.id, opId, result);
-  saveStateNow('catch-cancel');
   conn.send(result);
+  saveStateSoon('catch-cancel');
 }
 // v18.1.1 catch-status: consulta/recuperação após reconectar. Sem
 // ticketId devolve o ticket ativo da conta (ou state null). Com ticketId
@@ -7409,7 +7471,8 @@ function handleCatchStatus(conn, msg) {
   if (TICKET_ACTIVE_STATES.has(ticket.state) && ticket.disconnectedAt) {
     // checkpoints vencidos durante a queda não punem a reconexão: o
     // desafio atual (na janela devolvida) é o que precisa ser ecoado
-    const elapsed = Math.max(0, now() - ticket.session.startedAt);
+    const elapsed = ticketLastSample(ticket)
+      ? ticketLastSample(ticket).elapsedMs : 0;
     ticket.challengeForgivenBeforeMs = Math.max(
       ticket.challengeForgivenBeforeMs || 0, elapsed);
     ticket.disconnectedAt = null;
