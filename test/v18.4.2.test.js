@@ -157,7 +157,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.2',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.3',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -319,13 +319,13 @@ function previewMatches(tk, cl) {
 
 function unitTests() {
   console.log('\n— v18.4.2 unit: versão/cliente estático —');
-  check('versão 18.4.2/protocolo 19', srv.VERSION === '18.4.2' &&
-    srv.PROTOCOL === 19 && srv.REQUIRED_CLIENT_VERSION === '18.4.2');
+  check('versão 18.4.3/protocolo 19', srv.VERSION === '18.4.3' &&
+    srv.PROTOCOL === 19 && srv.REQUIRED_CLIENT_VERSION === '18.4.3');
   check('catchPreview exportado e nulo sem ticket', typeof srv.catchPreview === 'function'
     ? srv.catchPreview(null) === null : true);
   const candidates = [process.env.OO_CLIENT_HTML,
     path.join(__dirname, '..', 'index.html'),
-    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.2.html')]
+    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.3.html')]
     .filter(Boolean);
   const file = candidates.find(f => fs.existsSync(f));
   if (!file) { skip('checagens do cliente', 'HTML não encontrado'); return; }
@@ -342,8 +342,8 @@ function unitTests() {
   check('cliente: sem fade longo no banner/cerimônia (120/150ms)',
     cli.includes('transition: opacity .12s') &&
     cli.includes('transition:opacity .15s'));
-  check('cliente: versão 18.4.2 + protocolo 19 + anti-reabertura preservada',
-    cli.includes('Ocean Odyssey v18.4.2') && cli.includes('protocol: 19') &&
+  check('cliente: versão 18.4.3 + protocolo 19 + anti-reabertura preservada',
+    cli.includes('Ocean Odyssey v18.4.3') && cli.includes('protocol: 19') &&
     cli.includes("ticket.phase === 'confirming'"));
   const notifyLines = cli.split('\n').filter(l => l.includes('this.notify('));
   const tech = notifyLines.filter(l =>
@@ -361,7 +361,7 @@ async function integration() {
   const proc = spawnSrv(PORT, env);
   try {
     const h = await waitHealth(PORT);
-    check('health 18.4.2/protocolo 19/cap preview', h.version === '18.4.2' &&
+    check('health 18.4.2/protocolo 19/cap preview', h.version === '18.4.3' &&
       h.protocol === 19 && h.caps.includes('catch-visual-preview') &&
       h.caps.includes('catch-instant-confirm'));
     const fisher = await join(PORT, 'fisher1842');

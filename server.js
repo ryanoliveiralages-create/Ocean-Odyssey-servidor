@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.2)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.3)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,8 +26,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.4.2';
-const REQUIRED_CLIENT_VERSION = '18.4.2';
+const VERSION = '18.4.3';
+const REQUIRED_CLIENT_VERSION = '18.4.3';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -2859,7 +2859,7 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   'migration-classes', 'migration-quarantine', 'profile-revalidate',
   'catch-ticket-states', 'catch-cancel', 'catch-status',
   'catch-schedule-window', 'catch-challenge',
-  'catch-instant-confirm', 'catch-gap-conservative', 'catch-visual-preview', 'competitive-eligibility',
+  'catch-instant-confirm', 'catch-gap-conservative', 'catch-visual-preview', 'catch-background-confirm', 'competitive-eligibility',
   // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
   'auto-identity', 'profile-auto-sync',
   // v18.4: modelo matemático único, máquina de estados, casco autoritativo,
@@ -6845,12 +6845,26 @@ function handleCatchTicket(conn, msg) {
       }
     }
     if (existing && TICKET_ACTIVE_STATES.has(existing.state)) {
-      // duas capturas simultâneas na mesma conta: a segunda é recusada
-      // com o estado/resume da ativa (retomar ou catch-cancel)
-      return fail('ticket-active',
-        'Já há uma pescaria em andamento nesta conta (1 ticket ativo). ' +
-        'Retome com catch-status ou cancele com catch-cancel.',
-        { state: existing.state, activeTicket: ticketView(existing, false) });
+      // v18.4.3: minigame encerrado + claim enviado = confirmação em
+      // SEGUNDO PLANO. O jogador já pode arremessar de novo; o ticket
+      // anterior continua decidível pelo claim/status (idempotente,
+      // um peixe por ticket) sem travar a vara.
+      const background = existing.state === 'claim_pending'
+        || (existing.state === 'incomplete' && existing.claimAttempted === true);
+      const pendingCount = [...catchTickets.values()].filter(x =>
+        x.accountId === acc.id && x.slotId === conn.slotId
+        && (x.state === 'claim_pending'
+          || (x.state === 'incomplete' && x.claimAttempted === true))).length;
+      if (!background || pendingCount >= 8) {
+        // duas capturas simultâneas na mesma conta: a segunda é recusada
+        // com o estado/resume da ativa (retomar ou catch-cancel)
+        return fail('ticket-active',
+          'Já há uma pescaria em andamento nesta conta (1 ticket ativo). ' +
+          'Retome com catch-status ou cancele com catch-cancel.',
+          { state: existing.state, activeTicket: ticketView(existing, false) });
+      }
+      audit('info', 'catch-ticket-background-confirm', acc.id, p.pid,
+        existing.ticketId + ' state=' + existing.state);
     }
     if (activeTicketByAccount.get(acc.id) === existingId) {
       activeTicketByAccount.delete(acc.id);
@@ -6862,8 +6876,15 @@ function handleCatchTicket(conn, msg) {
     return fail('rod-not-owned', 'Vara não possuída neste perfil.');
   }
   const baitId = typeof msg.baitId === 'string' ? msg.baitId : (profile.equippedBait || '');
+  // isca reservada pelas confirmações em segundo plano (consumo no claim):
+  // sem isso, 1 isca renderia 2 pescarias enquanto o ack não chega.
+  const baitReserved = baitId ? [...catchTickets.values()].filter(x =>
+    x.accountId === acc.id && x.slotId === conn.slotId && x.baitId === baitId
+    && (x.state === 'claim_pending'
+      || (x.state === 'incomplete' && x.claimAttempted === true))).length : 0;
   if (baitId && (!CAT.baits[baitId] ||
-      stackAvailable(profile, tradeHoldsFor(acc.id, conn.slotId), 'bait', baitId) < 1)) {
+      stackAvailable(profile, tradeHoldsFor(acc.id, conn.slotId), 'bait', baitId)
+        - baitReserved < 1)) {
     return fail('bait-not-owned', 'Isca não possuída/sem estoque livre neste perfil.');
   }
   const profileEnchant = profile.rodEnchants[rodId] || '';
@@ -7072,6 +7093,7 @@ function handleCatchClaim(conn, msg) {
     return fail('ticket-invalid', 'Ticket corrompido/sem sessão.', ticket);
   }
   const serverElapsed = t - session.startedAt;
+  ticket.claimAttempted = true; // v18.4.3: minigame encerrado, fundo ok
   setTicketState(ticket, 'claim_pending', 'claim');
   const incomplete = (reason, progress, extra) => {
     // Recuperável de verdade: estado incomplete + resume p/ continuar o
