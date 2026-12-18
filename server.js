@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.3.1)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.0)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,7 +26,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.3.1';
+const VERSION = '18.4.0';
+const REQUIRED_CLIENT_VERSION = '18.4.0';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -43,6 +44,7 @@ const CFG = {
   startTod: envNum('OO_START_TOD', 8.0),       // hora inicial do mundo (0–24)
   todRate: envNum('OO_TOD_RATE', 0.045),       // horas de jogo por segundo real (24h ≈ 533s)
   weatherMinSec: envNum('OO_WEATHER_MIN_SEC', 110),
+  startWeather: process.env.OO_START_WEATHER || '', // testes/ops: clima inicial da sala
   weatherMaxSec: envNum('OO_WEATHER_MAX_SEC', 200),
   auroraDenominator: envNum('OO_AURORA_DENOMINATOR', 169), // 1/169 ao entrar na noite
   firstEventSec: envNum('OO_FIRST_EVENT_SEC', 90),
@@ -502,7 +504,8 @@ function validateCatch(msg, room, player, t) {
   }
   const data = { copies, n2: copies, fish: sp.name, fishId: sp.id,
                  rarity: sp.rarity, region: sp.region, mut,
-                 kg: Math.round(kg * 10) / 10 };
+                 kg: sp.id === 'relic_encantada' ? RELIC_FIXED_KG
+                   : Math.round(kg * 100) / 100 };
   if (value !== undefined) data.value = value;
   if (x !== undefined) data.x = x;
   if (y !== undefined) data.y = y;
@@ -1055,7 +1058,8 @@ class Room {
     this.players = new Map();          // pid -> player
     this.rev = 0;
     this.tod = ((CFG.startTod % 24) + 24) % 24;
-    this.weather = pickWeather(null);
+    this.weather = WEATHERS.some(w => w[0] === CFG.startWeather)
+      ? CFG.startWeather : pickWeather(null);
     this.weatherNextAt = now() + rand(CFG.weatherMinSec, CFG.weatherMaxSec) * 1000;
     this.aurora = false;
     this.ev = null;                    // evento oceânico ativo
@@ -1211,14 +1215,30 @@ function issueOrRotateToken(pid, t) {
 // NÃO busca o snapshot de volta no boot).
 const persistence = { restored: false, lastSaveAt: null, lastError: null, timer: null };
 function persistenceInfo() {
-  return { enabled: CFG.stateEnabled, lastSaveAt: persistence.lastSaveAt,
+  // Honesto sobre durabilidade (v18.4): caminho padrão ./oo-state.json em
+  // disco efêmero (Render free) NÃO é durável; durável = caminho
+  // configurado (disco persistente) ou webhook+restore externos.
+  const external = !!(CFG.stateWebhookUrl && CFG.stateRestoreUrl);
+  const mode = !CFG.stateEnabled ? 'disabled'
+    : external ? 'external-webhook-restore'
+    : CFG.statePathConfigured ? 'configured-file' : 'ephemeral-default';
+  return { enabled: CFG.stateEnabled, mode,
+           durable: mode === 'configured-file' ||
+             mode === 'external-webhook-restore',
+           warning: mode === 'ephemeral-default'
+             ? 'OO_STATE_FILE nao configurado: ./oo-state.json pode sumir em deploy/restart (disco efemero). Configure disco persistente ou webhook+restore.'
+             : mode === 'disabled'
+             ? 'Persistencia desligada: contas/perfis/tickets somem no restart.'
+             : null,
+           lastSaveAt: persistence.lastSaveAt,
            restored: persistence.restored,
            restoredFrom: persistence.restoredFrom || null,
            externalRestore: persistence.externalRestore || null,
            lockHeld: !!stateLock.held, lastError: persistence.lastError || null,
            pathConfigured: CFG.statePathConfigured,
            schema: 2, generation: stateGeneration, econLocked,
-           accounts: accounts.size, guilds: guilds.size };
+           accounts: accounts.size, guilds: guilds.size,
+           catchTickets: catchTickets.size };
 }
 function serializeRoom(room) {
   return {
@@ -1631,6 +1651,60 @@ function tickRoom(room, t) {
       }
     }
   }
+  // Casco autoritativo (v18.4): desgaste pelo clima GLOBAL do servidor,
+  // tempo do servidor e presença validada a bordo (chuva -1/s, tempestade
+  // -5/s, sem regeneração, fora de Vertigo). Quebra é estado confirmado
+  // pelo servidor (boat-broken + snapshot inBoat=0 até reparar).
+  {
+    const rate = room.weather === 'Tempestade' ? 5
+      : room.weather === 'Chuvoso' ? 1 : 0;
+    const worn = new Set();
+    for (const p of room.players.values()) {
+      if (!p.conn || p.conn.closed || p.stale || !p.hasState) continue;
+      const profile = getProfile(p.conn);
+      if (!profile) continue;
+      const boatId = profile.equippedBoat;
+      if (!boatId || !profile.ownedBoats.includes(boatId)) continue;
+      const hull = boatHullOf(profile, boatId);
+      p.boatHull = hull;
+      p.boatBroken = hull <= 0 ? boatId : null;
+      if (!rate || dtSec <= 0 || p.inBoat !== 1 || p.vertigo === 1 ||
+          hull <= 0) continue;
+      if (p.boat && p.boat !== boatId) continue; // presença em outro barco
+      const key = p.conn.accountId + ':' + p.conn.slotId + ':' + boatId;
+      if (worn.has(key)) continue; // mesma conta/slot: desgasta 1x por tick
+      worn.add(key);
+      if (!profile.boatHulls) profile.boatHulls = {};
+      const after = Math.round(clamp(hull - rate * dtSec, 0, 100) * 100) / 100;
+      profile.boatHulls[boatId] = after;
+      p.boatHull = after;
+      metricInc('boatWearTicks');
+      const intChanged = Math.ceil(after) !== Math.ceil(hull);
+      if (after <= 0) {
+        p.boatBroken = boatId;
+        profile.rev++;
+        metricInc('boatBroken');
+        const eventId = newId('boat_', 10);
+        p.conn.send({ t: 'boat-broken', boatId, hull: 0, broken: true,
+          eventId, weather: room.weather, serverNow: t,
+          profile: profileView(profile), rev: profile.rev });
+        audit('warn', 'boat-broken', p.conn.accountId, p.pid,
+          boatId + ' ' + eventId);
+        saveStateNow('boat-broken');
+        room.broadcast({ t: 'player-state', player: playerSnapshot(p),
+          serverTs: t });
+      } else if (intChanged) {
+        metricInc('hullSyncSent');
+        p.conn.send({ t: 'boat-hull', boatId, hull: after, broken: false,
+          ratePerSec: rate, weather: room.weather, serverNow: t });
+        if (!p._hullBroadcastAt || t - p._hullBroadcastAt >= 1000) {
+          p._hullBroadcastAt = t;
+          room.broadcast({ t: 'player-state', player: playerSnapshot(p),
+            serverTs: t }, p.pid);
+        }
+      }
+    }
+  }
   tickCreature(room, t, dtSec); // v17.1: criatura compartilhada da sala
   tickActivities(room, t);      // v18: chefe coop/expedições
   tickGlobalActivities(t);      // v18: torneio/missões/medidor (1x/s)
@@ -1674,7 +1748,12 @@ function playerSnapshot(p) {
     lantern: p.lantern, lt: p.lantern,   // lt = nome curto da presença do cliente
     x: p.hasState ? p.x : null, y: p.hasState ? p.y : null,
     vx: p.vx, vy: p.vy, dir: p.dir, state: p.state,
-    vertigo: p.vertigo, inBoat: p.inBoat, angle: p.angle, boatSpeed: p.boatSpeed,
+    vertigo: p.vertigo,
+    inBoat: p.boatBroken ? 0 : p.inBoat,
+    boatHull: (p.boatHull === undefined || p.boatHull === null)
+      ? null : Math.round(p.boatHull * 100) / 100,
+    boatBroken: !!p.boatBroken,
+    angle: p.angle, boatSpeed: p.boatBroken ? 0 : p.boatSpeed,
     rodState: p.rodState, bobber: p.bobber ? [p.bobber[0], p.bobber[1]] : null,
     moving: p.moving, diving: p.diving, teleport: p.teleport,
     suit: p.suit, mask: p.mask, tank: p.tank,
@@ -1742,7 +1821,7 @@ function newPlayer(pid, msg, conn) {
     appearance: cleanAppearance(null),
     rod: '', lastRod: '', boat: null, lantern: '',
     filteredName: null, nameErrorPending: false,
-    neonSince: 0, neonSent: false,
+    neonSince: 0, neonSent: false, boatHull: null, boatBroken: null,
     x: 0, y: 0, vx: 0, vy: 0, dir: '', state: '',
     vertigo: bool01(msg.vertigo), inBoat: 0, angle: 0, boatSpeed: 0, rodState: '', bobber: null,
     moving: 0, diving: 0, teleport: 0, suit: '', mask: null, tank: null,
@@ -1751,7 +1830,7 @@ function newPlayer(pid, msg, conn) {
     joinedAt: now(), lastSeen: now(),
     takeoverStamps: [],
     rate: { state: [], chat: [], event: [], aurora: [], test: [], tradeReq: [], catch: [], econ: [], catchTicket: [], guildChat: [] },
-    accountId: null, guildTag: '', guildName: '', companion: '',
+    accountId: null, guildTag: '', guildName: '', companion: '', sessionGen: 1,
     lastCatchAt: 0,
   };
   applyIdentityFields(p, msg);
@@ -1794,9 +1873,42 @@ function onConnClosed(conn) {
 const ROOM_RE = /^[a-z0-9][a-z0-9_-]{2,23}$/;
 const PID_RE = /^[A-Za-z0-9_-]{4,64}$/;
 
+function clientVersionOk(v) {
+  if (v === undefined || v === null || v === '') return true;
+  const parts = String(v).split('.').map(x => parseInt(x, 10));
+  const req = REQUIRED_CLIENT_VERSION.split('.').map(x => parseInt(x, 10));
+  if (parts.some(x => !Number.isFinite(x))) return false;
+  for (let i = 0; i < 3; i++) {
+    if ((parts[i] || 0) > req[i]) return true;
+    if ((parts[i] || 0) < req[i]) return false;
+  }
+  return true;
+}
 function handleHello(conn, msg) {
   const roomId = typeof msg.room === 'string' ? msg.room : '';
   const pid = typeof msg.pid === 'string' ? msg.pid : '';
+  // v18.4 compatibilidade: cliente que declara protocolo/versão antigos
+  // recebe erro CLARO e fecha (nunca entra fingindo que sincronizou).
+  // Sem campo protocol = cliente legado de presença (sem economia).
+  if ((msg.protocol !== undefined && Number(msg.protocol) !== PROTOCOL) ||
+      !clientVersionOk(msg.clientVersion)) {
+    metricInc('protocolRejected');
+    audit('warn', 'protocol-outdated', null, pid || null,
+      'protocol=' + String(msg.protocol) + ' clientVersion=' +
+      String(msg.clientVersion || '-'));
+    conn.send({ t: 'error', code: 'protocol-outdated',
+      type: 'protocol-outdated',
+      message: 'Cliente desatualizado: este servidor exige Ocean Odyssey v' +
+        REQUIRED_CLIENT_VERSION + ' (protocol ' + PROTOCOL + '). ' +
+        'Atualize o jogo e reconecte; seu save local não foi alterado.',
+      requiredProtocol: PROTOCOL,
+      requiredClientVersion: REQUIRED_CLIENT_VERSION,
+      gotProtocol: msg.protocol === undefined ? null : Number(msg.protocol) || null,
+      gotClientVersion: msg.clientVersion || null,
+      serverVersion: VERSION, serverNow: now() });
+    conn.close(4002, 'protocol-outdated');
+    return;
+  }
   const fail = (code, message) => {
     if (++conn.helloFails >= 5) { conn.sendError(code, message); conn.close(1008, 'hello'); return; }
     conn.sendError(code, message);
@@ -1854,6 +1966,7 @@ function handleHello(conn, msg) {
     existing.sessionId = cleanSessionId(msg.sessionId, pid);
     if (msg.vertigo !== undefined) existing.vertigo = bool01(msg.vertigo);
     applyIdentityFields(existing, msg);
+    existing.sessionGen = (existing.sessionGen || 0) + 1;
     existing.seq = -1;              // seq pode recomeçar na reconexão
     existing.jumpFree = true;       // 1º state pós-reconexão não sofre anti-salto
     existing.lastSeen = t;
@@ -1892,7 +2005,9 @@ function sendWelcome(conn) {
   conn.send({
     t: 'welcome', pid: conn.player.pid, room: room.id, worldId: room.worldId,
     ...(sessionToken ? { sessionToken } : {}),
-    serverTs: now(), rev: room.rev,
+    serverTs: now(), serverNow: now(), rev: room.rev,
+    version: VERSION, requiredClientVersion: REQUIRED_CLIENT_VERSION,
+    sessionGen: conn.player.sessionGen || 1,
     protocol: PROTOCOL, caps: CAPS,
     account: accountView(conn),
     act: actSummary(room),
@@ -1959,7 +2074,7 @@ function handleState(conn, msg) {
   const ang = Number(msg.angle);
   if (Number.isFinite(ang)) p.angle = Math.round(Math.atan2(Math.sin(ang), Math.cos(ang)) * 1000) / 1000;
   const bs = Number(msg.boatSpeed);
-  p.boatSpeed = Number.isFinite(bs) ? Math.round(clamp(bs, -600, 600)) : 0;
+  p.boatSpeed = Number.isFinite(bs) ? Math.round(clamp(bs, -900, 900)) : 0;
   if (ROD_STATES.has(msg.rodState)) p.rodState = msg.rodState;
   else if (msg.rodState === '') p.rodState = '';
   p.bobber = cleanBobber(msg.bobber, p.x, p.y);   // entrada [x,y] ou {x,y}; saída [x,y]
@@ -2558,10 +2673,10 @@ function handleEvent(conn, msg) {
     // v18: cliente protocol 18 com perfil NÃO anuncia captura: o peixe é
     // sorteado no servidor via catch-ticket/catch-claim. Legado (sem
     // conta/perfil) mantém a validação de plausibilidade da v17.2.
-    if (conn.protocol === 18 && getProfile(conn)) {
+    if (conn.protocol === PROTOCOL && getProfile(conn)) {
       conn.send({ t: 'error', code: 'catch-rejected', kind: 'catch-rejected',
                   eid, reason: 'use-catch-ticket',
-                  message: 'Protocolo 18: use catch-ticket (mordida) + catch-claim; o servidor sorteia o peixe.',
+                  message: 'Protocolo ' + PROTOCOL + ': use catch-ticket (mordida) + catch-claim; o servidor sorteia o peixe.',
                   serverTs: t });
       return;
     }
@@ -2625,7 +2740,7 @@ function handleAuroraTotem(conn, msg) {
       : 'aurora-' + crypto.randomBytes(6).toString('hex');
     return handleEcon(conn, { t: 'econ', opId, kind: 'aurora-totem', payload: {} });
   }
-  if (conn.protocol === 18) {
+  if (conn.protocol === PROTOCOL) {
     return conn.sendError('no-profile',
       'Protocolo 18: Totem de Aurora exige conta+perfil (débito autoritativo).');
   }
@@ -2654,6 +2769,23 @@ function handleMessage(conn, msg) {
   if (t === 'hello') return handleHello(conn, msg);
   if (t === 'auth-recover') return handleAuthRecover(conn, msg);
   if (!conn.player) return conn.sendError('not-joined', 'Envie {t:"hello",...} antes de qualquer outra mensagem.');
+  // Recursos autoritativos exigem protocol 19 (cliente v18.4.0): legado de
+  // presença não mexe em economia/pesca/perfil — erro claro, sem simular.
+  const AUTHORITATIVE = new Set(['auth-register', 'auth-revoke',
+    'profile-import', 'profile-auto-sync', 'profile-revalidate',
+    'profile-create-native', 'catch-cancel', 'catch-status',
+    'catch-progress', 'profile-sync', 'claim-ack', 'econ', 'catch-ticket',
+    'catch-claim', 'act', 'guild']); // aurora-totem legado tem regra própria
+  if (AUTHORITATIVE.has(t) && conn.protocol !== PROTOCOL) {
+    metricInc('protocolRejected');
+    return conn.send({ t: 'error', code: 'protocol-outdated',
+      type: 'protocol-outdated',
+      message: 'Este recurso exige Ocean Odyssey v' + REQUIRED_CLIENT_VERSION +
+        ' (protocol ' + PROTOCOL + '). Atualize o jogo.',
+      requiredProtocol: PROTOCOL,
+      requiredClientVersion: REQUIRED_CLIENT_VERSION,
+      serverVersion: VERSION, serverNow: now() });
+  }
   switch (t) {
     case 'state': return handleState(conn, msg);
     case 'chat': return handleChat(conn, msg);
@@ -2701,8 +2833,8 @@ function handleMessage(conn, msg) {
 // ACHIEVEMENTS_DATA, FISH_DATABASE favBait/prefs/shape, ROD_WORLD).
 // Preço/recompensa é SEMPRE calculado aqui; valor vindo do cliente é
 // ignorado (ou só aceito como teto saneado na importação).
-const CAT = {"rods":{"improvisada":{"price":0,"luck":0,"maxKg":20,"tier":1,"req":1,"place":"porto"},"madeira":{"price":150,"luck":3,"maxKg":45,"tier":1,"req":1,"place":"porto"},"bambu":{"price":360,"luck":5,"maxKg":70,"tier":1,"req":1,"place":"palmeiras"},"pescador":{"price":750,"luck":8,"maxKg":130,"tier":1,"req":1,"place":"porto"},"reforcada":{"price":1450,"luck":10,"maxKg":320,"tier":2,"req":10,"place":"naufragios"},"carbono":{"price":2700,"luck":12,"maxKg":420,"tier":2,"req":10,"place":"porto"},"marinha":{"price":4400,"luck":19,"maxKg":650,"tier":2,"req":10,"place":"recife"},"mares":{"price":6900,"luck":21,"maxKg":950,"tier":3,"req":25,"place":"submersa"},"cristal":{"price":10500,"luck":29,"maxKg":1300,"tier":3,"req":25,"place":"cristalina"},"glacial":{"price":15500,"luck":30,"maxKg":1800,"tier":3,"req":25,"place":"glacial"},"vulcanica":{"price":21800,"luck":35,"maxKg":2600,"tier":3,"req":25,"place":"vulcanica"},"eletrica":{"price":29200,"luck":37,"maxKg":3200,"tier":3,"req":25,"place":"tempestades"},"fantasma":{"price":39800,"luck":50,"maxKg":4100,"tier":3,"req":25,"place":"fantasma"},"tempestades":{"price":53500,"luck":50,"maxKg":5600,"tier":4,"req":45,"place":"tempestades"},"guardiao":{"price":67500,"luck":53,"maxKg":8200,"tier":4,"req":45,"place":"submersa"},"profundezas":{"price":89000,"luck":55,"maxKg":12500,"tier":4,"req":45,"place":"vertigo"},"lunar":{"price":114000,"luck":70,"maxKg":15000,"tier":4,"req":45,"place":"fantasma"},"solar":{"price":121000,"luck":67,"maxKg":16500,"tier":4,"req":45,"place":"vulcanica"},"eclipse":{"price":158000,"luck":83,"maxKg":22000,"tier":4,"req":45,"place":"santuario"},"abissal":{"price":208000,"luck":86,"maxKg":36000,"tier":4,"req":45,"place":"vertigo"},"espectral":{"price":262000,"luck":99,"maxKg":42000,"tier":5,"req":65,"place":"fantasma"},"draconica":{"price":335000,"luck":110,"maxKg":58000,"tier":5,"req":65,"place":"vulcanica"},"prismatica":{"price":382000,"luck":101,"maxKg":64000,"tier":5,"req":65,"place":"vertigo"},"celestial":{"price":422000,"luck":132,"maxKg":68000,"tier":5,"req":65,"place":"cristalina"},"leviata":{"price":532000,"luck":142,"maxKg":98000,"tier":5,"req":65,"place":"santuario"},"vertigem":{"price":650000,"luck":76,"maxKg":150000,"tier":6,"req":85,"place":"vertigo"},"oceano":{"price":668000,"luck":159,"maxKg":125000,"tier":5,"req":65,"place":"santuario"},"estrelas":{"price":845000,"luck":185,"maxKg":170000,"tier":5,"req":65,"place":"cristalina"},"abismo_et":{"price":1100000,"luck":208,"maxKg":260000,"tier":6,"req":85,"place":"abismo"},"rei_mares":{"price":1430000,"luck":219,"maxKg":390000,"tier":6,"req":85,"place":"santuario"},"cronos":{"price":1860000,"luck":232,"maxKg":560000,"tier":6,"req":85,"place":"fantasma"},"primordial":{"price":2380000,"luck":272,"maxKg":900000,"tier":6,"req":85,"place":"santuario"},"atlantida_rod":{"price":2820000,"luck":316,"maxKg":1200000,"tier":7,"req":90,"place":"crafting"},"celestial_rod":{"price":3300000,"luck":294,"maxKg":1450000,"tier":7,"req":95,"place":"crafting"},"magma_rod":{"price":3060000,"luck":297,"maxKg":1750000,"tier":7,"req":92,"place":"crafting"},"espectro_nav":{"price":2670000,"luck":280,"maxKg":1100000,"tier":7,"req":88,"place":"crafting"},"relampago_preso":{"price":480000,"luck":96,"maxKg":52000,"tier":5,"req":55,"place":"crafting"},"espelho_calmo":{"price":520000,"luck":104,"maxKg":60000,"tier":5,"req":58,"place":"crafting"},"mare_faminta":{"price":450000,"luck":88,"maxKg":48000,"tier":5,"req":52,"place":"crafting"},"farol":{"price":760000,"luck":128,"maxKg":90000,"tier":6,"req":68,"place":"crafting"}},"boats":{"jangada":0,"canoa":350,"madeira":900,"pesca":2200,"veleiro":4500,"lancha":8500,"exploracao":15000,"alta_vel":26000,"glacial":42000,"blindado":68000,"vulcanico":105000,"fantasma":165000,"abissal":250000,"celestial":380000,"leviata_ship":600000},"lanterns":{"lamp_brasa":{"price":25000,"craft":false},"lamp_coral":{"price":55000,"craft":false},"lamp_cristal":{"price":115000,"craft":false},"lamp_abissal":{"price":220000,"craft":false},"lamp_oraculo":{"price":380000,"craft":false},"lamp_coracao":{"price":568000,"craft":false},"lamp_fantasma":{"price":0,"craft":true}},"baits":{"minhoca":{"price":8,"luck":6,"mut":0},"larva":{"price":14,"luck":12,"mut":1},"alga":{"price":18,"luck":14,"mut":2},"camarao":{"price":28,"luck":24,"mut":3},"sardinha":{"price":42,"luck":32,"mut":3},"peixe_peq":{"price":55,"luck":38,"mut":4},"lula":{"price":75,"luck":50,"mut":6},"luminosa":{"price":110,"luck":65,"mut":12},"magnetica":{"price":140,"luck":72,"mut":14},"cristalina":{"price":190,"luck":90,"mut":24},"vulcanica":{"price":320,"luck":88,"mut":20},"glacial":{"price":280,"luck":76,"mut":20},"abissal":{"price":900,"luck":214,"mut":28},"espectral":{"price":1400,"luck":248,"mut":35},"lendaria":{"price":2200,"luck":260,"mut":45}},"potions":{"luck_1":{"cost":5000,"cat":"luck","tier":1,"bonus":0.25,"dur":300},"luck_2":{"cost":10000,"cat":"luck","tier":2,"bonus":0.5,"dur":300},"luck_3":{"cost":15000,"cat":"luck","tier":3,"bonus":0.75,"dur":300},"xp_1":{"cost":5000,"cat":"xp","tier":1,"bonus":0.25,"dur":300},"xp_2":{"cost":10000,"cat":"xp","tier":2,"bonus":0.5,"dur":300},"xp_3":{"cost":15000,"cat":"xp","tier":3,"bonus":0.75,"dur":300},"lure_1":{"cost":5000,"cat":"lure","tier":1,"bonus":0.25,"dur":300},"lure_2":{"cost":10000,"cat":"lure","tier":2,"bonus":0.5,"dur":300},"lure_3":{"cost":15000,"cat":"lure","tier":3,"bonus":0.75,"dur":300}},"materials":["perola","coral_arcano","minerio_magma","oricalco","fragmento_est","essencia_fant","escama_chefe","madeira_flutuante","fibra_palmeira","areia_dourada","concha_ressonante","minerio_gelido","cinza_vulcanica","escama_cristalina","fio_espectral","ambar_abissal","nucleo_tempestade","osso_leviata"],"recipes":{"craft_suit_thermal":{"coins":12000,"req":20,"mats":{"minerio_magma":3,"perola":2},"effect":"thermalSuit","rod":null,"lantern":null,"bait":null,"potion":null},"craft_suit_omni":{"coins":455000,"req":50,"mats":{"minerio_magma":8,"perola":6,"fragmento_est":4,"escama_chefe":1},"effect":"omniSuit","rod":null,"lantern":null,"bait":null,"potion":null},"craft_lantern_abyss":{"coins":8500,"req":15,"mats":{"perola":3,"coral_arcano":2},"effect":"abyssLantern","rod":null,"lantern":null,"bait":null,"potion":null},"craft_sonar_boat":{"coins":18000,"req":25,"mats":{"oricalco":2,"fragmento_est":2},"effect":"boatRadar","rod":null,"lantern":null,"bait":null,"potion":null},"craft_bait_astral":{"coins":2200,"req":10,"mats":{"fragmento_est":1,"perola":1},"effect":null,"rod":null,"lantern":null,"bait":["lendaria",5],"potion":null},"craft_bait_ignea":{"coins":1400,"req":15,"mats":{"minerio_magma":1},"effect":null,"rod":null,"lantern":null,"bait":["vulcanica",8],"potion":null},"craft_rod_atlantis":{"coins":450000,"req":90,"mats":{"oricalco":5,"perola":5,"escama_chefe":1},"effect":null,"rod":"atlantida_rod","lantern":null,"bait":null,"potion":null},"craft_rod_magma":{"coins":480000,"req":92,"mats":{"minerio_magma":6,"escama_chefe":1},"effect":null,"rod":"magma_rod","lantern":null,"bait":null,"potion":null},"craft_rod_leme":{"coins":420000,"req":88,"mats":{"essencia_fant":6,"escama_chefe":1},"effect":null,"rod":"espectro_nav","lantern":null,"bait":null,"potion":null},"craft_rod_lira":{"coins":520000,"req":95,"mats":{"fragmento_est":8,"perola":4,"escama_chefe":1},"effect":null,"rod":"celestial_rod","lantern":null,"bait":null,"potion":null},"craft_rod_relampago":{"coins":120000,"req":55,"mats":{"nucleo_tempestade":4,"fio_espectral":2,"madeira_flutuante":6},"effect":null,"rod":"relampago_preso","lantern":null,"bait":null,"potion":null},"craft_rod_espelho":{"coins":140000,"req":58,"mats":{"escama_cristalina":6,"ambar_abissal":2,"concha_ressonante":4},"effect":null,"rod":"espelho_calmo","lantern":null,"bait":null,"potion":null},"craft_rod_mare":{"coins":90000,"req":52,"mats":{"concha_ressonante":6,"areia_dourada":8,"coral_arcano":3},"effect":null,"rod":"mare_faminta","lantern":null,"bait":null,"potion":null},"craft_rod_farol":{"coins":260000,"req":68,"mats":{"fragmento_est":4,"escama_cristalina":4,"ambar_abissal":2},"effect":null,"rod":"farol","lantern":null,"bait":null,"potion":null},"craft_lamp_fantasma":{"coins":300000,"req":70,"mats":{"fio_espectral":6,"ambar_abissal":4,"fragmento_est":3,"escama_chefe":1},"effect":null,"rod":null,"lantern":"lamp_fantasma","bait":null,"potion":null},"craft_bait_espectral":{"coins":6000,"req":40,"mats":{"fio_espectral":1,"essencia_fant":1},"effect":null,"rod":null,"lantern":null,"bait":["espectral",6],"potion":null},"craft_potion_luck":{"coins":9000,"req":35,"mats":{"escama_cristalina":2,"areia_dourada":4},"effect":null,"rod":null,"lantern":null,"bait":null,"potion":["luck_3",2]},"craft_potion_xp":{"coins":9000,"req":35,"mats":{"concha_ressonante":3,"fibra_palmeira":4},"effect":null,"rod":null,"lantern":null,"bait":null,"potion":["xp_3",2]}},"companions":{"comp_explorador":{"cost":45000,"req":8,"bonus":"treasure"},"comp_biologa":{"cost":65000,"req":12,"bonus":"xp"},"comp_navegador":{"cost":90000,"req":18,"bonus":"speed"},"comp_engenheiro":{"cost":140000,"req":25,"bonus":"boss"},"comp_mergulhador":{"cost":180000,"req":30,"bonus":"oxygen"}},"bosses":{"boss_leviata":{"region":"santuario","minLevel":45,"maxHp":1200,"coins":35000,"xp":12000,"relics":4,"damage":[14,19]},"boss_kraken":{"region":"tempestades","minLevel":35,"maxHp":950,"coins":24000,"xp":8500,"relics":3,"damage":[12,16]},"boss_abissal":{"region":"abismo","minLevel":40,"maxHp":1050,"coins":28000,"xp":9800,"relics":3,"damage":[18,24]},"boss_fantasma":{"region":"cemiterio","minLevel":50,"maxHp":1350,"coins":42000,"xp":14500,"relics":5,"damage":[13,18]},"boss_atlantida":{"region":"atlantida","minLevel":55,"maxHp":1500,"coins":52000,"xp":18000,"relics":6,"damage":[20,27]}},"discoveries":{"disc_porto":{"region":"porto","angle":2.35,"coins":900,"mat":["madeira_flutuante",3],"coop":false},"disc_palmeiras":{"region":"palmeiras","angle":-0.7,"coins":1400,"mat":["concha_ressonante",2],"coop":false},"disc_recife":{"region":"recife","angle":1.15,"coins":2200,"mat":["coral_arcano",2],"coop":false},"disc_naufragios":{"region":"naufragios","angle":0.45,"coins":3200,"mat":["perola",1],"coop":false},"disc_vulcanica":{"region":"vulcanica","angle":2.9,"coins":5200,"mat":["cinza_vulcanica",3],"coop":false},"disc_glacial":{"region":"glacial","angle":-1.9,"coins":6800,"mat":["minerio_gelido",3],"coop":false},"disc_submersa":{"region":"submersa","angle":0.9,"coins":8400,"mat":["coral_arcano",3],"coop":false},"disc_cristalina":{"region":"cristalina","angle":-2.6,"coins":11000,"mat":["escama_cristalina",2],"coop":false},"disc_tempestades":{"region":"tempestades","angle":1.8,"coins":14000,"mat":["nucleo_tempestade",1],"coop":false},"disc_abismo":{"region":"abismo","angle":-0.25,"coins":18000,"mat":["ambar_abissal",1],"coop":false},"disc_fantasma":{"region":"fantasma","angle":2.1,"coins":22000,"mat":["fio_espectral",1],"coop":false},"disc_santuario":{"region":"santuario","angle":-1.2,"coins":30000,"mat":["osso_leviata",1],"coop":true},"disc_atlantida":{"region":"atlantida","angle":0.2,"coins":42000,"mat":["oricalco",1],"coop":true},"disc_celestial":{"region":"celestial","angle":-2.2,"coins":52000,"mat":["fragmento_est",2],"coop":false},"disc_fenda":{"region":"fenda_vulc","angle":1.45,"coins":48000,"mat":["minerio_magma",2],"coop":false},"disc_cemiterio":{"region":"cemiterio","angle":-0.95,"coins":36000,"mat":["essencia_fant",2],"coop":true}},"mysteries":{"mist_tres_arcos":{"clues":["disc_porto","disc_vulcanica","disc_atlantida"],"coins":60000,"mat":["oricalco",2]},"mist_mesa":{"clues":["disc_glacial","disc_cemiterio","disc_santuario"],"coins":80000,"mat":["perola",3]},"mist_mare":{"clues":["disc_palmeiras","disc_recife","disc_abismo"],"coins":50000,"mat":["concha_ressonante",4]},"mist_carta":{"clues":["disc_naufragios","disc_celestial","disc_cristalina"],"coins":70000,"mat":["fragmento_est",3]}},"quests":{"q1":{"type":"catch_any","target":3,"coins":200,"xp":150,"bait":["camarao",5]},"q2":{"type":"regions","target":3,"coins":500,"xp":350,"bait":["sardinha",6]},"q3":{"type":"catch_rare","target":2,"coins":1400,"xp":800,"bait":null},"q4":{"type":"species","target":15,"coins":3200,"xp":1600,"bait":null},"q5":{"type":"mutation","target":1,"coins":4000,"xp":2100,"bait":["cristalina",5]},"q6":{"type":"legendary","target":1,"coins":14000,"xp":6000,"bait":null},"vq1":{"type":"vertigo_enter","target":1,"coins":18000,"xp":7500,"bait":["abissal",8]},"vq2":{"type":"vertigo_catch","target":1,"coins":24000,"xp":9500,"bait":null},"vq3":{"type":"vertigo_pockets","target":2,"coins":30000,"xp":11000,"bait":["espectral",6]},"vq4":{"type":"vertigo_catch","target":8,"coins":45000,"xp":16000,"bait":null},"vq5":{"type":"vertigo_rare","target":3,"coins":65000,"xp":22000,"bait":["lendaria",5]},"vq6":{"type":"vertigo_species","target":10,"coins":95000,"xp":32000,"bait":null},"vq7":{"type":"vertigo_legend","target":1,"coins":145000,"xp":48000,"bait":null},"vq8":{"type":"vertigo_species","target":16,"coins":220000,"xp":75000,"bait":null}},"matQuests":{"mq_tempestade":{"region":"tempestades","kind":"fishRarity","rarity":"Raro","mat":null,"qty":3,"rewardMat":"nucleo_tempestade","rewardQty":1,"cooldownMs":21600000},"mq_santuario":{"region":"santuario","kind":"material","rarity":null,"mat":"areia_dourada","qty":5,"rewardMat":"osso_leviata","rewardQty":1,"cooldownMs":43200000},"mq_abismo":{"region":"abismo","kind":"fishRarity","rarity":"Epico","mat":null,"qty":2,"rewardMat":"ambar_abissal","rewardQty":1,"cooldownMs":21600000},"mq_fantasma":{"region":"fantasma","kind":"material","rarity":null,"mat":"concha_ressonante","qty":4,"rewardMat":"fio_espectral","rewardQty":1,"cooldownMs":21600000},"mq_cristalina":{"region":"cristalina","kind":"fishRarity","rarity":"Raro","mat":null,"qty":3,"rewardMat":"escama_cristalina","rewardQty":2,"cooldownMs":14400000},"mq_porto":{"region":"porto","kind":"material","rarity":null,"mat":"madeira_flutuante","qty":4,"rewardMat":"concha_ressonante","rewardQty":2,"cooldownMs":7200000}},"merchant":{"porto":[["bait","minhoca",5,32],["bait","larva",5,56],["mat","madeira_flutuante",1,990],["mat","fibra_palmeira",1,880]],"palmeiras":[["bait","larva",5,60],["bait","alga",5,120],["mat","fibra_palmeira",1,770],["mat","concha_ressonante",1,2860]],"recife":[["bait","camarao",5,180],["mat","concha_ressonante",1,2640],["mat","coral_arcano",1,9900]],"naufragios":[["bait","sardinha",5,260],["mat","madeira_flutuante",1,770],["potion","luck_1",1,450]],"vulcanica":[["bait","vulcanica",5,900],["mat","cinza_vulcanica",1,3520],["potion","lure_1",1,450]],"glacial":[["bait","glacial",5,900],["mat","minerio_gelido",1,3740],["potion","xp_1",1,450]],"submersa":[["bait","alga",5,110],["mat","coral_arcano",1,9350],["mat","fibra_palmeira",1,825]],"cristalina":[["bait","cristalina",5,1100],["mat","escama_cristalina",1,15400],["potion","luck_2",1,1400]],"tempestades":[["bait","magnetica",5,700],["mat","madeira_flutuante",1,935],["potion","lure_2",1,1400]],"abismo":[["bait","abissal",5,1600],["mat","ambar_abissal",1,57200],["potion","luck_2",1,1500]],"fantasma":[["bait","espectral",5,1800],["bait","luminosa",5,800],["mat","fio_espectral",1,52800]],"santuario":[["bait","lendaria",3,6000],["mat","osso_leviata",1,264000],["potion","luck_3",1,4200]],"atlantida":[["bait","abissal",5,1500],["mat","oricalco",1,198000],["potion","xp_3",1,4200]],"celestial":[["bait","luminosa",5,750],["mat","fragmento_est",1,71500],["potion","lure_3",1,4200]],"fenda_vulc":[["bait","vulcanica",5,850],["mat","cinza_vulcanica",1,3300],["mat","minerio_magma",1,57200]],"cemiterio":[["bait","espectral",5,1700],["mat","fio_espectral",1,50600],["mat","essencia_fant",1,57200]]},"regionDrops":{"porto":[["madeira_flutuante",5],["fibra_palmeira",4],["areia_dourada",3]],"palmeiras":[["fibra_palmeira",5],["concha_ressonante",3],["areia_dourada",4]],"recife":[["concha_ressonante",4],["coral_arcano",3],["areia_dourada",3]],"naufragios":[["madeira_flutuante",6],["perola",2]],"vulcanica":[["cinza_vulcanica",5],["minerio_magma",2]],"glacial":[["minerio_gelido",6],["perola",2]],"submersa":[["coral_arcano",4],["fibra_palmeira",3],["madeira_flutuante",3]],"cristalina":[["escama_cristalina",5],["fragmento_est",2]],"tempestades":[["nucleo_tempestade",3],["madeira_flutuante",4]],"abismo":[["ambar_abissal",3],["perola",3]],"fantasma":[["fio_espectral",3],["essencia_fant",3]],"santuario":[["osso_leviata",2],["areia_dourada",3],["perola",2]],"atlantida":[["oricalco",2],["perola",3],["escama_cristalina",2]],"celestial":[["fragmento_est",3],["escama_cristalina",3]],"fenda_vulc":[["cinza_vulcanica",4],["minerio_magma",3]],"cemiterio":[["fio_espectral",3],["essencia_fant",3],["madeira_flutuante",3]],"vertigo":[["fio_espectral",3],["ambar_abissal",3],["perola",2]],"ocean":[["madeira_flutuante",4],["concha_ressonante",2],["areia_dourada",2]]},"mutations":[{"id":"none","name":"Normal","mult":1,"chance":0,"weightMult":1},{"id":"brilhante","name":"Brilhante","mult":1.5,"chance":0.09,"weightMult":1},{"id":"shiny","name":"Shiny","mult":1.8,"chance":0.02,"weightMult":1},{"id":"sparkling","name":"Sparkling","mult":2.4,"chance":0.012,"weightMult":1},{"id":"dourado","name":"Dourado","mult":2.2,"chance":0.055,"weightMult":1},{"id":"albino","name":"Albino","mult":2,"chance":0.045,"weightMult":1},{"id":"darkened","name":"Darkened","mult":2.6,"chance":0.01,"weightMult":1.1},{"id":"cristalino","name":"Cristalino","mult":2.6,"chance":0.038,"weightMult":1},{"id":"eletrico","name":"Electric","mult":3,"chance":0.028,"weightMult":1},{"id":"congelado","name":"Congelado","mult":3.2,"chance":0.022,"weightMult":1},{"id":"translucent","name":"Translucent","mult":3.4,"chance":0.004,"weightMult":0.9},{"id":"flamejante","name":"Flamejante","mult":3.5,"chance":0.018,"weightMult":1},{"id":"purified","name":"Purified","mult":3.8,"chance":0.003,"weightMult":0.95},{"id":"espectral","name":"Espectral","mult":4.2,"chance":0.012,"weightMult":1},{"id":"chaotic","name":"Chaotic","mult":4.5,"chance":0,"weightMult":1},{"id":"sombrio","name":"Sombrio","mult":4.8,"chance":0.008,"weightMult":1},{"id":"perolado","name":"Perolado","mult":5.4,"chance":0.006,"weightMult":1},{"id":"sanguine","name":"Sanguine","mult":5.5,"chance":0,"weightMult":1.15},{"id":"celestial","name":"Celestial","mult":6.2,"chance":0.004,"weightMult":1},{"id":"atlante","name":"Atlante","mult":6.5,"chance":0,"weightMult":1},{"id":"cosmico","name":"Cósmico","mult":7.5,"chance":0.0025,"weightMult":1},{"id":"estelar","name":"Estelar","mult":8.2,"chance":0.002,"weightMult":1},{"id":"abissal","name":"Abyssal","mult":9,"chance":0.0015,"weightMult":1},{"id":"ancestral","name":"Ancestral","mult":12,"chance":0.0008,"weightMult":1},{"id":"hexed","name":"Hexed","mult":3,"chance":0.005,"weightMult":1}],"enchants":{"abyssal":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"abyssal"},"blessed":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"blessed"},"breezed":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"breezed"},"chaotic":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"chaotic"},"chronos":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"chronos"},"clever":{"luckPct":0,"mutRel":0,"xpMult":2.25,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"controlled":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"divine":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"flashline":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"flashline"},"ghastly":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0.1,"maxKgAdd":0,"durabilityAdd":0,"special":"ghastly"},"hasty":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"hunter":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"insight":{"luckPct":0,"mutRel":0,"xpMult":1.5,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"insight"},"long":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"lucky":{"luckPct":0.25,"mutRel":0.5,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"momentum":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"momentum"},"mutated":{"luckPct":0,"mutRel":0.9,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"noir":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.2,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"noir"},"quality":{"luckPct":0.2,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"resilient":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"sacrificial":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"sacrificial"},"scavenger":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"scavenger"},"scrapper":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"scrapper"},"sea_king":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.3,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"steady":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"storming":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"storming"},"swift":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null},"unbreakable":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":10000,"durabilityAdd":50,"special":null},"wormhole":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"wormhole"}},"regions":{"porto":{"req":1,"x":0,"y":0,"radius":405},"palmeiras":{"req":5,"x":2360,"y":-1280,"radius":435},"recife":{"req":10,"x":2070,"y":2070,"radius":370},"naufragios":{"req":15,"x":-2260,"y":1870,"radius":420},"vulcanica":{"req":20,"x":4390,"y":2190,"radius":465},"glacial":{"req":25,"x":-4280,"y":-2430,"radius":480},"submersa":{"req":30,"x":-2190,"y":-2260,"radius":390},"cristalina":{"req":35,"x":3230,"y":-3810,"radius":410},"tempestades":{"req":40,"x":-4570,"y":2430,"radius":440},"abismo":{"req":45,"x":460,"y":4570,"radius":450},"fantasma":{"req":50,"x":-820,"y":-4570,"radius":405},"santuario":{"req":60,"x":5030,"y":-1390,"radius":495},"atlantida":{"req":68,"x":-6490,"y":-5340,"radius":525},"celestial":{"req":75,"x":6800,"y":-6220,"radius":510},"fenda_vulc":{"req":72,"x":6990,"y":5640,"radius":520},"cemiterio":{"req":62,"x":-6700,"y":5730,"radius":535}},"titles":["novato","rei_pesca","cacador_lendas","explorador_ab","guardiao_atl","domador_prof","mestre_oceanos","guardiao_arcos","quarto_convidado","ouvinte_mare","leitor_carta"],"achievements":["ach_primeiro","ach_50","ach_250","ach_1000","ach_esp10","ach_esp50","ach_esp100","ach_esp200","ach_raro","ach_epico","ach_lendario","ach_mitico","ach_exotico","ach_secreto","ach_reliquia","ach_mutacao","ach_perfeito10","ach_venda10k","ach_venda100k","ach_venda1m","ach_nv10","ach_nv25","ach_nv50","ach_nv75","ach_nv100","ach_reg4","ach_reg8","ach_reg16","ach_chefe1","ach_chefe5","ach_vertigo1","ach_vertigo25","ach_aurora","ach_evento","ach_evento10","ach_contrato1","ach_contrato10","ach_fav1","ach_fav5","ach_peso100","ach_peso500","ach_disc1","ach_disc8","ach_disc16","ach_mist1","ach_mist3","ach_cri6","ach_coop1","ach_mist4","ach_obs6","ach_bestiario218"],"fishExtra":{"fish_1":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_2":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_3":["minhoca","Dia","Ensolarado","Primavera","school"],"fish_4":["minhoca","Manhã","Qualquer","Qualquer","dart"],"fish_5":["camarao","Dia","Qualquer","Verão","predator"],"fish_6":["alga","Tarde","Ensolarado","Qualquer","dart"],"fish_7":["camarao","Dia","Qualquer","Primavera","school"],"fish_8":["larva","Manhã","Nublado","Outono","serpent"],"fish_9":["sardinha","Tarde","Qualquer","Verão","predator"],"fish_10":["peixe_peq","Amanhecer","Ensolarado","Verão","dart"],"fish_11":["camarao","Pôr do sol","Ensolarado","Primavera","dart"],"fish_12":["luminosa","Noite","Neblina","Outono","predator"],"fish_13":["lendaria","Amanhecer","Ensolarado","Primavera","leviathan"],"fish_14":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_15":["alga","Dia","Ensolarado","Verão","school"],"fish_16":["larva","Dia","Ensolarado","Qualquer","school"],"fish_17":["alga","Manhã","Ensolarado","Primavera","school"],"fish_18":["alga","Dia","Ensolarado","Verão","dart"],"fish_19":["camarao","Dia","Ensolarado","Verão","school"],"fish_20":["sardinha","Tarde","Ensolarado","Verão","predator"],"fish_21":["sardinha","Manhã","Ensolarado","Verão","dart"],"fish_22":["lula","Tarde","Ventania","Verão","predator"],"fish_23":["camarao","Pôr do sol","Ensolarado","Primavera","ray"],"fish_24":["peixe_peq","Meio-dia","Ensolarado","Verão","predator"],"fish_25":["lendaria","Pôr do sol","Ensolarado","Verão","leviathan"],"fish_26":["espectral","Amanhecer","Ensolarado","Primavera","jelly"],"fish_27":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_28":["larva","Dia","Ensolarado","Qualquer","school"],"fish_29":["larva","Manhã","Ensolarado","Primavera","school"],"fish_30":["alga","Dia","Ensolarado","Verão","dart"],"fish_31":["larva","Manhã","Ensolarado","Primavera","seahorse"],"fish_32":["camarao","Pôr do sol","Qualquer","Verão","predator"],"fish_33":["camarao","Tarde","Nublado","Outono","octopus"],"fish_34":["sardinha","Tarde","Qualquer","Verão","predator"],"fish_35":["peixe_peq","Noite","Qualquer","Verão","serpent"],"fish_36":["luminosa","Amanhecer","Ensolarado","Primavera","serpent"],"fish_37":["alga","Meio-dia","Ensolarado","Verão","turtle"],"fish_38":["cristalina","Pôr do sol","Ensolarado","Primavera","serpent"],"fish_39":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_40":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_41":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_42":["minhoca","Qualquer","Nublado","Qualquer","crab"],"fish_43":["camarao","Tarde","Nublado","Outono","dart"],"fish_44":["sardinha","Noite","Nublado","Qualquer","serpent"],"fish_45":["camarao","Dia","Qualquer","Outono","puffer"],"fish_46":["sardinha","Tarde","Ventania","Verão","predator"],"fish_47":["luminosa","Noite","Neblina","Outono","octopus"],"fish_48":["magnetica","Noite","Chuvoso","Outono","serpent"],"fish_49":["lula","Noite","Tempestade","Outono","octopus"],"fish_50":["magnetica","Madrugada","Neblina","Outono","leviathan"],"fish_51":["espectral","Noite","Neblina","Inverno","serpent"],"fish_52":["lendaria","Madrugada","Tempestade","Outono","crab"],"fish_53":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_54":["larva","Dia","Ensolarado","Verão","school"],"fish_55":["camarao","Qualquer","Qualquer","Verão","crab"],"fish_56":["vulcanica","Meio-dia","Ensolarado","Verão","dart"],"fish_57":["vulcanica","Dia","Ensolarado","Verão","school"],"fish_58":["vulcanica","Tarde","Ensolarado","Verão","serpent"],"fish_59":["vulcanica","Meio-dia","Ensolarado","Verão","predator"],"fish_60":["vulcanica","Pôr do sol","Ensolarado","Verão","serpent"],"fish_61":["sardinha","Meio-dia","Ensolarado","Verão","predator"],"fish_62":["lendaria","Tarde","Ensolarado","Verão","serpent"],"fish_63":["lendaria","Meio-dia","Ensolarado","Verão","ray"],"fish_64":["vulcanica","Pôr do sol","Ventania","Verão","leviathan"],"fish_65":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_66":["minhoca","Qualquer","Nevasca","Inverno","dart"],"fish_67":["minhoca","Manhã","Nublado","Inverno","school"],"fish_68":["camarao","Dia","Nublado","Inverno","school"],"fish_69":["glacial","Manhã","Nevasca","Inverno","dart"],"fish_70":["camarao","Amanhecer","Nublado","Outono","dart"],"fish_71":["sardinha","Tarde","Nevasca","Inverno","predator"],"fish_72":["cristalina","Noite","Nevasca","Inverno","dart"],"fish_73":["lula","Amanhecer","Nevasca","Inverno","predator"],"fish_74":["sardinha","Dia","Nevasca","Inverno","predator"],"fish_75":["glacial","Noite","Nevasca","Inverno","leviathan"],"fish_76":["espectral","Madrugada","Nevasca","Inverno","serpent"],"fish_77":["glacial","Noite","Nevasca","Inverno","leviathan"],"fish_78":["lendaria","Madrugada","Nevasca","Inverno","leviathan"],"fish_79":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_80":["alga","Dia","Chuvoso","Primavera","school"],"fish_81":["minhoca","Tarde","Chuvoso","Primavera","dart"],"fish_82":["larva","Manhã","Chuvoso","Primavera","school"],"fish_83":["camarao","Tarde","Nublado","Verão","predator"],"fish_84":["peixe_peq","Dia","Chuvoso","Primavera","predator"],"fish_85":["alga","Amanhecer","Neblina","Primavera","dart"],"fish_86":["luminosa","Noite","Chuvoso","Outono","serpent"],"fish_87":["alga","Amanhecer","Chuvoso","Primavera","leviathan"],"fish_88":["lendaria","Dia","Chuvoso","Primavera","serpent"],"fish_89":["espectral","Amanhecer","Neblina","Primavera","jelly"],"fish_90":["alga","Tarde","Chuvoso","Primavera","octopus"],"fish_91":["lendaria","Amanhecer","Chuvoso","Primavera","jelly"],"fish_92":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_93":["cristalina","Qualquer","Qualquer","Qualquer","school"],"fish_94":["larva","Qualquer","Qualquer","Qualquer","dart"],"fish_95":["cristalina","Noite","Qualquer","Qualquer","school"],"fish_96":["luminosa","Qualquer","Qualquer","Outono","dart"],"fish_97":["cristalina","Noite","Qualquer","Inverno","serpent"],"fish_98":["cristalina","Madrugada","Qualquer","Qualquer","ray"],"fish_99":["cristalina","Noite","Qualquer","Inverno","serpent"],"fish_100":["magnetica","Qualquer","Qualquer","Qualquer","crab"],"fish_101":["cristalina","Noite","Qualquer","Inverno","leviathan"],"fish_102":["espectral","Madrugada","Qualquer","Qualquer","jelly"],"fish_103":["cristalina","Meio-dia","Ensolarado","Primavera","ray"],"fish_104":["lendaria","Madrugada","Qualquer","Inverno","leviathan"],"fish_105":["minhoca","Qualquer","Tempestade","Qualquer","dart"],"fish_106":["minhoca","Tarde","Ventania","Outono","school"],"fish_107":["larva","Dia","Ventania","Verão","ray"],"fish_108":["sardinha","Tarde","Chuvoso","Outono","dart"],"fish_109":["magnetica","Noite","Tempestade","Outono","ray"],"fish_110":["sardinha","Tarde","Tempestade","Outono","predator"],"fish_111":["peixe_peq","Noite","Tempestade","Outono","predator"],"fish_112":["lula","Noite","Tempestade","Outono","leviathan"],"fish_113":["magnetica","Noite","Tempestade","Inverno","serpent"],"fish_114":["lendaria","Tarde","Tempestade","Outono","ray"],"fish_115":["espectral","Noite","Tempestade","Outono","jelly"],"fish_116":["lendaria","Madrugada","Tempestade","Inverno","leviathan"],"fish_117":["lendaria","Noite","Tempestade","Outono","leviathan"],"fish_118":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_119":["luminosa","Noite","Qualquer","Qualquer","predator"],"fish_120":["luminosa","Noite","Qualquer","Qualquer","lantern"],"fish_121":["lula","Noite","Qualquer","Inverno","predator"],"fish_122":["peixe_peq","Madrugada","Qualquer","Qualquer","predator"],"fish_123":["abissal","Noite","Qualquer","Outono","serpent"],"fish_124":["abissal","Madrugada","Qualquer","Inverno","octopus"],"fish_125":["luminosa","Noite","Neblina","Inverno","serpent"],"fish_126":["abissal","Madrugada","Qualquer","Inverno","leviathan"],"fish_127":["abissal","Noite","Tempestade","Inverno","serpent"],"fish_128":["abissal","Madrugada","Qualquer","Inverno","leviathan"],"fish_129":["lula","Noite","Qualquer","Inverno","octopus"],"fish_130":["lendaria","Madrugada","Tempestade","Inverno","leviathan"],"fish_131":["minhoca","Noite","Neblina","Qualquer","jelly"],"fish_132":["espectral","Noite","Neblina","Outono","dart"],"fish_133":["luminosa","Noite","Neblina","Qualquer","jelly"],"fish_134":["espectral","Noite","Neblina","Outono","school"],"fish_135":["espectral","Madrugada","Neblina","Outono","ray"],"fish_136":["espectral","Noite","Neblina","Outono","predator"],"fish_137":["espectral","Madrugada","Neblina","Outono","jelly"],"fish_138":["espectral","Noite","Neblina","Inverno","serpent"],"fish_139":["espectral","Madrugada","Neblina","Outono","leviathan"],"fish_140":["espectral","Noite","Neblina","Inverno","leviathan"],"fish_141":["espectral","Madrugada","Neblina","Outono","predator"],"fish_142":["lendaria","Noite","Neblina","Outono","ray"],"fish_143":["lendaria","Madrugada","Neblina","Inverno","leviathan"],"fish_144":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_145":["alga","Dia","Ensolarado","Primavera","school"],"fish_146":["camarao","Manhã","Ensolarado","Primavera","school"],"fish_147":["peixe_peq","Dia","Ensolarado","Verão","predator"],"fish_148":["luminosa","Meio-dia","Ensolarado","Verão","ray"],"fish_149":["cristalina","Amanhecer","Ensolarado","Primavera","ray"],"fish_150":["lendaria","Pôr do sol","Ensolarado","Verão","serpent"],"fish_151":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_152":["lendaria","Noite","Ensolarado","Primavera","leviathan"],"fish_153":["lula","Noite","Tempestade","Outono","octopus"],"fish_154":["lendaria","Madrugada","Ensolarado","Inverno","leviathan"],"fish_155":["lendaria","Pôr do sol","Tempestade","Verão","leviathan"],"fish_156":["lendaria","Amanhecer","Ensolarado","Primavera","leviathan"],"fish_157":["luminosa","Qualquer","Qualquer","Qualquer","lantern"],"fish_158":["abissal","Qualquer","Qualquer","Qualquer","dart"],"fish_159":["espectral","Qualquer","Qualquer","Qualquer","crab"],"fish_160":["espectral","Qualquer","Qualquer","Qualquer","dart"],"fish_161":["cristalina","Qualquer","Qualquer","Qualquer","serpent"],"fish_162":["abissal","Qualquer","Qualquer","Qualquer","octopus"],"fish_163":["cristalina","Qualquer","Qualquer","Qualquer","jelly"],"fish_164":["abissal","Qualquer","Qualquer","Qualquer","predator"],"fish_165":["cristalina","Qualquer","Qualquer","Qualquer","rune"],"fish_166":["abissal","Qualquer","Qualquer","Qualquer","ray"],"fish_167":["abissal","Qualquer","Qualquer","Qualquer","serpent"],"fish_168":["espectral","Qualquer","Qualquer","Qualquer","octopus"],"fish_169":["abissal","Qualquer","Qualquer","Qualquer","leviathan"],"fish_170":["lendaria","Qualquer","Qualquer","Qualquer","leviathan"],"fish_171":["espectral","Qualquer","Qualquer","Qualquer","rune"],"fish_172":["lendaria","Qualquer","Qualquer","Qualquer","abyss_heart"],"serpente_ancia":["espectral","Qualquer","Qualquer","Qualquer","serpente_ancia"],"fish_174":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_175":["alga","Dia","Ensolarado","Primavera","school"],"fish_176":["cristalina","Manhã","Ensolarado","Verão","school"],"fish_177":["alga","Dia","Ensolarado","Primavera","turtle"],"fish_178":["cristalina","Tarde","Qualquer","Verão","crab"],"fish_179":["lendaria","Amanhecer","Ensolarado","Primavera","serpent"],"fish_180":["abissal","Noite","Qualquer","Inverno","predator"],"fish_181":["lendaria","Tarde","Tempestade","Outono","predator"],"fish_182":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_183":["lendaria","Amanhecer","Ensolarado","Primavera","relic_stone"],"fish_184":["larva","Qualquer","Qualquer","Qualquer","jelly"],"fish_185":["larva","Dia","Ensolarado","Primavera","ray"],"fish_186":["cristalina","Amanhecer","Ensolarado","Primavera","school"],"fish_187":["luminosa","Meio-dia","Ensolarado","Verão","ray"],"fish_188":["cristalina","Noite","Ensolarado","Inverno","serpent"],"fish_189":["lendaria","Amanhecer","Ventania","Primavera","leviathan"],"fish_190":["lendaria","Tarde","Ensolarado","Verão","serpent"],"fish_191":["espectral","Noite","Ensolarado","Inverno","leviathan"],"fish_192":["lendaria","Amanhecer","Ensolarado","Primavera","ray"],"fish_193":["lendaria","Meio-dia","Ensolarado","Verão","relic_stone"],"fish_194":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_195":["vulcanica","Qualquer","Qualquer","Verão","dart"],"fish_196":["vulcanica","Qualquer","Qualquer","Verão","crab"],"fish_197":["vulcanica","Tarde","Ensolarado","Verão","serpent"],"fish_198":["sardinha","Meio-dia","Ensolarado","Verão","predator"],"fish_199":["vulcanica","Pôr do sol","Ventania","Verão","octopus"],"fish_200":["lendaria","Meio-dia","Ensolarado","Verão","predator"],"fish_201":["lendaria","Noite","Tempestade","Verão","leviathan"],"fish_202":["lendaria","Meio-dia","Ensolarado","Verão","ray"],"fish_203":["lendaria","Pôr do sol","Ensolarado","Verão","relic_stone"],"fish_204":["magnetica","Qualquer","Neblina","Qualquer","serpent"],"fish_205":["espectral","Noite","Neblina","Outono","lantern"],"fish_206":["camarao","Tarde","Neblina","Outono","octopus"],"fish_207":["espectral","Noite","Neblina","Outono","predator"],"fish_208":["espectral","Madrugada","Neblina","Inverno","ray"],"fish_209":["abissal","Noite","Tempestade","Outono","leviathan"],"fish_210":["lula","Noite","Tempestade","Outono","octopus"],"fish_211":["espectral","Madrugada","Neblina","Inverno","leviathan"],"fish_212":["espectral","Noite","Neblina","Outono","serpent"],"fish_213":["lendaria","Madrugada","Tempestade","Outono","relic_stone"],"evento_cardume":["sardinha","Qualquer","Qualquer","Qualquer","predator"],"evento_isonade":["lula","Qualquer","Qualquer","Qualquer","predator"],"evento_bioluminescente":["luminosa","Noite","Qualquer","Qualquer","octopus"],"evento_criatura_rara":["lendaria","Qualquer","Qualquer","Qualquer","leviathan"],"relic_encantada":["lendaria","Qualquer","Qualquer","Qualquer","relic_stone"]}};
-const PROTOCOL = 18;
+const CAT = {"rods":{"improvisada":{"price":0,"luck":0,"maxKg":20,"tier":1,"req":1,"place":"porto","lure":8,"ctrl":16,"res":10,"prog":0,"dist":85,"cat":"Inicial"},"madeira":{"price":150,"luck":3,"maxKg":45,"tier":1,"req":1,"place":"porto","lure":14,"ctrl":18,"res":16,"prog":0,"dist":92,"cat":"Básica"},"bambu":{"price":360,"luck":5,"maxKg":70,"tier":1,"req":1,"place":"palmeiras","lure":26,"ctrl":19,"res":14,"prog":2,"dist":98,"cat":"Básica"},"pescador":{"price":750,"luck":8,"maxKg":130,"tier":1,"req":1,"place":"porto","lure":22,"ctrl":22,"res":24,"prog":3,"dist":108,"cat":"Básica"},"reforcada":{"price":1450,"luck":10,"maxKg":320,"tier":2,"req":10,"place":"naufragios","lure":28,"ctrl":23,"res":42,"prog":0,"dist":112,"cat":"Intermediária"},"carbono":{"price":2700,"luck":12,"maxKg":420,"tier":2,"req":10,"place":"porto","lure":42,"ctrl":24,"res":30,"prog":0,"dist":126,"cat":"Intermediária"},"marinha":{"price":4400,"luck":19,"maxKg":650,"tier":2,"req":10,"place":"recife","lure":40,"ctrl":26,"res":36,"prog":4,"dist":120,"cat":"Intermediária"},"mares":{"price":6900,"luck":21,"maxKg":950,"tier":3,"req":25,"place":"submersa","lure":52,"ctrl":28,"res":44,"prog":0,"dist":132,"cat":"Avançada"},"cristal":{"price":10500,"luck":29,"maxKg":1300,"tier":3,"req":25,"place":"cristalina","lure":46,"ctrl":29,"res":42,"prog":2,"dist":126,"cat":"Avançada"},"glacial":{"price":15500,"luck":30,"maxKg":1800,"tier":3,"req":25,"place":"glacial","lure":50,"ctrl":34,"res":72,"prog":0,"dist":130,"cat":"Avançada"},"vulcanica":{"price":21800,"luck":35,"maxKg":2600,"tier":3,"req":25,"place":"vulcanica","lure":54,"ctrl":27,"res":78,"prog":0,"dist":134,"cat":"Especial"},"eletrica":{"price":29200,"luck":37,"maxKg":3200,"tier":3,"req":25,"place":"tempestades","lure":68,"ctrl":31,"res":52,"prog":0,"dist":142,"cat":"Especial"},"fantasma":{"price":39800,"luck":50,"maxKg":4100,"tier":3,"req":25,"place":"fantasma","lure":58,"ctrl":34,"res":58,"prog":3,"dist":148,"cat":"Especial"},"tempestades":{"price":53500,"luck":50,"maxKg":5600,"tier":4,"req":45,"place":"tempestades","lure":72,"ctrl":35,"res":66,"prog":8,"dist":150,"cat":"Épica"},"guardiao":{"price":67500,"luck":53,"maxKg":8200,"tier":4,"req":45,"place":"submersa","lure":64,"ctrl":42,"res":104,"prog":0,"dist":146,"cat":"Épica"},"profundezas":{"price":89000,"luck":55,"maxKg":12500,"tier":4,"req":45,"place":"vertigo","lure":60,"ctrl":36,"res":96,"prog":6,"dist":158,"cat":"Vertigo"},"lunar":{"price":114000,"luck":70,"maxKg":15000,"tier":4,"req":45,"place":"fantasma","lure":76,"ctrl":40,"res":84,"prog":5,"dist":156,"cat":"Lendária"},"solar":{"price":121000,"luck":67,"maxKg":16500,"tier":4,"req":45,"place":"vulcanica","lure":78,"ctrl":38,"res":88,"prog":7,"dist":158,"cat":"Lendária"},"eclipse":{"price":158000,"luck":83,"maxKg":22000,"tier":4,"req":45,"place":"santuario","lure":82,"ctrl":42,"res":96,"prog":6,"dist":164,"cat":"Lendária"},"abissal":{"price":208000,"luck":86,"maxKg":36000,"tier":4,"req":45,"place":"vertigo","lure":66,"ctrl":30,"res":138,"prog":4,"dist":170,"cat":"Vertigo"},"espectral":{"price":262000,"luck":99,"maxKg":42000,"tier":5,"req":65,"place":"fantasma","lure":88,"ctrl":44,"res":104,"prog":5,"dist":168,"cat":"Mítica"},"draconica":{"price":335000,"luck":110,"maxKg":58000,"tier":5,"req":65,"place":"vulcanica","lure":90,"ctrl":43,"res":132,"prog":4,"dist":172,"cat":"Mítica"},"prismatica":{"price":382000,"luck":101,"maxKg":64000,"tier":5,"req":65,"place":"vertigo","lure":80,"ctrl":46,"res":118,"prog":5,"dist":176,"cat":"Vertigo"},"celestial":{"price":422000,"luck":132,"maxKg":68000,"tier":5,"req":65,"place":"cristalina","lure":96,"ctrl":47,"res":116,"prog":7,"dist":178,"cat":"Mítica"},"leviata":{"price":532000,"luck":142,"maxKg":98000,"tier":5,"req":65,"place":"santuario","lure":100,"ctrl":45,"res":152,"prog":3,"dist":182,"cat":"Ancestral"},"vertigem":{"price":650000,"luck":76,"maxKg":150000,"tier":6,"req":85,"place":"vertigo","lure":64,"ctrl":45,"res":176,"prog":0,"dist":190,"cat":"Relíquia Vertigo"},"oceano":{"price":668000,"luck":159,"maxKg":125000,"tier":5,"req":65,"place":"santuario","lure":108,"ctrl":50,"res":140,"prog":0,"dist":186,"cat":"Ancestral"},"estrelas":{"price":845000,"luck":185,"maxKg":170000,"tier":5,"req":65,"place":"cristalina","lure":104,"ctrl":49,"res":146,"prog":6,"dist":190,"cat":"Ancestral"},"abismo_et":{"price":1100000,"luck":208,"maxKg":260000,"tier":6,"req":85,"place":"abismo","lure":112,"ctrl":51,"res":176,"prog":7,"dist":196,"cat":"Secreta"},"rei_mares":{"price":1430000,"luck":219,"maxKg":390000,"tier":6,"req":85,"place":"santuario","lure":116,"ctrl":52,"res":168,"prog":5,"dist":198,"cat":"Secreta"},"cronos":{"price":1860000,"luck":232,"maxKg":560000,"tier":6,"req":85,"place":"fantasma","lure":128,"ctrl":50,"res":184,"prog":0,"dist":202,"cat":"Secreta"},"primordial":{"price":2380000,"luck":272,"maxKg":900000,"tier":6,"req":85,"place":"santuario","lure":132,"ctrl":54,"res":214,"prog":8,"dist":208,"cat":"Secreta"},"atlantida_rod":{"price":2820000,"luck":316,"maxKg":1200000,"tier":7,"req":90,"place":"crafting","lure":138,"ctrl":52,"res":226,"prog":0,"dist":212,"cat":"Relíquia"},"celestial_rod":{"price":3300000,"luck":294,"maxKg":1450000,"tier":7,"req":95,"place":"crafting","lure":146,"ctrl":55,"res":218,"prog":0,"dist":218,"cat":"Relíquia"},"magma_rod":{"price":3060000,"luck":297,"maxKg":1750000,"tier":7,"req":92,"place":"crafting","lure":134,"ctrl":50,"res":252,"prog":0,"dist":214,"cat":"Relíquia"},"espectro_nav":{"price":2670000,"luck":280,"maxKg":1100000,"tier":7,"req":88,"place":"crafting","lure":130,"ctrl":53,"res":210,"prog":0,"dist":210,"cat":"Relíquia"},"relampago_preso":{"price":480000,"luck":96,"maxKg":52000,"tier":5,"req":55,"place":"crafting","lure":84,"ctrl":42,"res":110,"prog":4,"dist":168,"cat":"Especial"},"espelho_calmo":{"price":520000,"luck":104,"maxKg":60000,"tier":5,"req":58,"place":"crafting","lure":78,"ctrl":46,"res":118,"prog":0,"dist":166,"cat":"Especial"},"mare_faminta":{"price":450000,"luck":88,"maxKg":48000,"tier":5,"req":52,"place":"crafting","lure":92,"ctrl":40,"res":100,"prog":5,"dist":170,"cat":"Especial"},"farol":{"price":760000,"luck":128,"maxKg":90000,"tier":6,"req":68,"place":"crafting","lure":88,"ctrl":47,"res":126,"prog":6,"dist":178,"cat":"Especial"}},"boats":{"jangada":0,"canoa":350,"madeira":900,"pesca":2200,"veleiro":4500,"lancha":8500,"exploracao":15000,"alta_vel":26000,"glacial":42000,"blindado":68000,"vulcanico":105000,"fantasma":165000,"abissal":250000,"celestial":380000,"leviata_ship":600000},"lanterns":{"lamp_brasa":{"price":25000,"craft":false},"lamp_coral":{"price":55000,"craft":false},"lamp_cristal":{"price":115000,"craft":false},"lamp_abissal":{"price":220000,"craft":false},"lamp_oraculo":{"price":380000,"craft":false},"lamp_coracao":{"price":568000,"craft":false},"lamp_fantasma":{"price":0,"craft":true}},"baits":{"minhoca":{"price":8,"luck":6,"mut":0,"lure":14,"ctrl":3,"res":2},"larva":{"price":14,"luck":12,"mut":1,"lure":20,"ctrl":4,"res":3},"alga":{"price":18,"luck":14,"mut":2,"lure":16,"ctrl":8,"res":5},"camarao":{"price":28,"luck":24,"mut":3,"lure":25,"ctrl":6,"res":7},"sardinha":{"price":42,"luck":32,"mut":3,"lure":28,"ctrl":6,"res":10},"peixe_peq":{"price":55,"luck":38,"mut":4,"lure":32,"ctrl":8,"res":12},"lula":{"price":75,"luck":50,"mut":6,"lure":36,"ctrl":10,"res":16},"luminosa":{"price":110,"luck":65,"mut":12,"lure":44,"ctrl":12,"res":15},"magnetica":{"price":140,"luck":72,"mut":14,"lure":40,"ctrl":14,"res":18},"cristalina":{"price":190,"luck":90,"mut":24,"lure":46,"ctrl":16,"res":20},"vulcanica":{"price":320,"luck":88,"mut":20,"lure":54,"ctrl":27,"res":78},"glacial":{"price":280,"luck":76,"mut":20,"lure":50,"ctrl":34,"res":72},"abissal":{"price":900,"luck":214,"mut":28,"lure":66,"ctrl":30,"res":138},"espectral":{"price":1400,"luck":248,"mut":35,"lure":88,"ctrl":44,"res":104},"lendaria":{"price":2200,"luck":260,"mut":45,"lure":82,"ctrl":30,"res":45}},"potions":{"luck_1":{"cost":5000,"cat":"luck","tier":1,"bonus":0.25,"dur":300},"luck_2":{"cost":10000,"cat":"luck","tier":2,"bonus":0.5,"dur":300},"luck_3":{"cost":15000,"cat":"luck","tier":3,"bonus":0.75,"dur":300},"xp_1":{"cost":5000,"cat":"xp","tier":1,"bonus":0.25,"dur":300},"xp_2":{"cost":10000,"cat":"xp","tier":2,"bonus":0.5,"dur":300},"xp_3":{"cost":15000,"cat":"xp","tier":3,"bonus":0.75,"dur":300},"lure_1":{"cost":5000,"cat":"lure","tier":1,"bonus":0.25,"dur":300},"lure_2":{"cost":10000,"cat":"lure","tier":2,"bonus":0.5,"dur":300},"lure_3":{"cost":15000,"cat":"lure","tier":3,"bonus":0.75,"dur":300}},"materials":["perola","coral_arcano","minerio_magma","oricalco","fragmento_est","essencia_fant","escama_chefe","madeira_flutuante","fibra_palmeira","areia_dourada","concha_ressonante","minerio_gelido","cinza_vulcanica","escama_cristalina","fio_espectral","ambar_abissal","nucleo_tempestade","osso_leviata"],"recipes":{"craft_suit_thermal":{"coins":12000,"req":20,"mats":{"minerio_magma":3,"perola":2},"effect":"thermalSuit","rod":null,"lantern":null,"bait":null,"potion":null},"craft_suit_omni":{"coins":455000,"req":50,"mats":{"minerio_magma":8,"perola":6,"fragmento_est":4,"escama_chefe":1},"effect":"omniSuit","rod":null,"lantern":null,"bait":null,"potion":null},"craft_lantern_abyss":{"coins":8500,"req":15,"mats":{"perola":3,"coral_arcano":2},"effect":"abyssLantern","rod":null,"lantern":null,"bait":null,"potion":null},"craft_sonar_boat":{"coins":18000,"req":25,"mats":{"oricalco":2,"fragmento_est":2},"effect":"boatRadar","rod":null,"lantern":null,"bait":null,"potion":null},"craft_bait_astral":{"coins":2200,"req":10,"mats":{"fragmento_est":1,"perola":1},"effect":null,"rod":null,"lantern":null,"bait":["lendaria",5],"potion":null},"craft_bait_ignea":{"coins":1400,"req":15,"mats":{"minerio_magma":1},"effect":null,"rod":null,"lantern":null,"bait":["vulcanica",8],"potion":null},"craft_rod_atlantis":{"coins":450000,"req":90,"mats":{"oricalco":5,"perola":5,"escama_chefe":1},"effect":null,"rod":"atlantida_rod","lantern":null,"bait":null,"potion":null},"craft_rod_magma":{"coins":480000,"req":92,"mats":{"minerio_magma":6,"escama_chefe":1},"effect":null,"rod":"magma_rod","lantern":null,"bait":null,"potion":null},"craft_rod_leme":{"coins":420000,"req":88,"mats":{"essencia_fant":6,"escama_chefe":1},"effect":null,"rod":"espectro_nav","lantern":null,"bait":null,"potion":null},"craft_rod_lira":{"coins":520000,"req":95,"mats":{"fragmento_est":8,"perola":4,"escama_chefe":1},"effect":null,"rod":"celestial_rod","lantern":null,"bait":null,"potion":null},"craft_rod_relampago":{"coins":120000,"req":55,"mats":{"nucleo_tempestade":4,"fio_espectral":2,"madeira_flutuante":6},"effect":null,"rod":"relampago_preso","lantern":null,"bait":null,"potion":null},"craft_rod_espelho":{"coins":140000,"req":58,"mats":{"escama_cristalina":6,"ambar_abissal":2,"concha_ressonante":4},"effect":null,"rod":"espelho_calmo","lantern":null,"bait":null,"potion":null},"craft_rod_mare":{"coins":90000,"req":52,"mats":{"concha_ressonante":6,"areia_dourada":8,"coral_arcano":3},"effect":null,"rod":"mare_faminta","lantern":null,"bait":null,"potion":null},"craft_rod_farol":{"coins":260000,"req":68,"mats":{"fragmento_est":4,"escama_cristalina":4,"ambar_abissal":2},"effect":null,"rod":"farol","lantern":null,"bait":null,"potion":null},"craft_lamp_fantasma":{"coins":300000,"req":70,"mats":{"fio_espectral":6,"ambar_abissal":4,"fragmento_est":3,"escama_chefe":1},"effect":null,"rod":null,"lantern":"lamp_fantasma","bait":null,"potion":null},"craft_bait_espectral":{"coins":6000,"req":40,"mats":{"fio_espectral":1,"essencia_fant":1},"effect":null,"rod":null,"lantern":null,"bait":["espectral",6],"potion":null},"craft_potion_luck":{"coins":9000,"req":35,"mats":{"escama_cristalina":2,"areia_dourada":4},"effect":null,"rod":null,"lantern":null,"bait":null,"potion":["luck_3",2]},"craft_potion_xp":{"coins":9000,"req":35,"mats":{"concha_ressonante":3,"fibra_palmeira":4},"effect":null,"rod":null,"lantern":null,"bait":null,"potion":["xp_3",2]}},"companions":{"comp_explorador":{"cost":45000,"req":8,"bonus":"treasure"},"comp_biologa":{"cost":65000,"req":12,"bonus":"xp"},"comp_navegador":{"cost":90000,"req":18,"bonus":"speed"},"comp_engenheiro":{"cost":140000,"req":25,"bonus":"boss"},"comp_mergulhador":{"cost":180000,"req":30,"bonus":"oxygen"}},"bosses":{"boss_leviata":{"region":"santuario","minLevel":45,"maxHp":1200,"coins":35000,"xp":12000,"relics":4,"damage":[14,19]},"boss_kraken":{"region":"tempestades","minLevel":35,"maxHp":950,"coins":24000,"xp":8500,"relics":3,"damage":[12,16]},"boss_abissal":{"region":"abismo","minLevel":40,"maxHp":1050,"coins":28000,"xp":9800,"relics":3,"damage":[18,24]},"boss_fantasma":{"region":"cemiterio","minLevel":50,"maxHp":1350,"coins":42000,"xp":14500,"relics":5,"damage":[13,18]},"boss_atlantida":{"region":"atlantida","minLevel":55,"maxHp":1500,"coins":52000,"xp":18000,"relics":6,"damage":[20,27]}},"discoveries":{"disc_porto":{"region":"porto","angle":2.35,"coins":900,"mat":["madeira_flutuante",3],"coop":false},"disc_palmeiras":{"region":"palmeiras","angle":-0.7,"coins":1400,"mat":["concha_ressonante",2],"coop":false},"disc_recife":{"region":"recife","angle":1.15,"coins":2200,"mat":["coral_arcano",2],"coop":false},"disc_naufragios":{"region":"naufragios","angle":0.45,"coins":3200,"mat":["perola",1],"coop":false},"disc_vulcanica":{"region":"vulcanica","angle":2.9,"coins":5200,"mat":["cinza_vulcanica",3],"coop":false},"disc_glacial":{"region":"glacial","angle":-1.9,"coins":6800,"mat":["minerio_gelido",3],"coop":false},"disc_submersa":{"region":"submersa","angle":0.9,"coins":8400,"mat":["coral_arcano",3],"coop":false},"disc_cristalina":{"region":"cristalina","angle":-2.6,"coins":11000,"mat":["escama_cristalina",2],"coop":false},"disc_tempestades":{"region":"tempestades","angle":1.8,"coins":14000,"mat":["nucleo_tempestade",1],"coop":false},"disc_abismo":{"region":"abismo","angle":-0.25,"coins":18000,"mat":["ambar_abissal",1],"coop":false},"disc_fantasma":{"region":"fantasma","angle":2.1,"coins":22000,"mat":["fio_espectral",1],"coop":false},"disc_santuario":{"region":"santuario","angle":-1.2,"coins":30000,"mat":["osso_leviata",1],"coop":true},"disc_atlantida":{"region":"atlantida","angle":0.2,"coins":42000,"mat":["oricalco",1],"coop":true},"disc_celestial":{"region":"celestial","angle":-2.2,"coins":52000,"mat":["fragmento_est",2],"coop":false},"disc_fenda":{"region":"fenda_vulc","angle":1.45,"coins":48000,"mat":["minerio_magma",2],"coop":false},"disc_cemiterio":{"region":"cemiterio","angle":-0.95,"coins":36000,"mat":["essencia_fant",2],"coop":true}},"mysteries":{"mist_tres_arcos":{"clues":["disc_porto","disc_vulcanica","disc_atlantida"],"coins":60000,"mat":["oricalco",2]},"mist_mesa":{"clues":["disc_glacial","disc_cemiterio","disc_santuario"],"coins":80000,"mat":["perola",3]},"mist_mare":{"clues":["disc_palmeiras","disc_recife","disc_abismo"],"coins":50000,"mat":["concha_ressonante",4]},"mist_carta":{"clues":["disc_naufragios","disc_celestial","disc_cristalina"],"coins":70000,"mat":["fragmento_est",3]}},"quests":{"q1":{"type":"catch_any","target":3,"coins":200,"xp":150,"bait":["camarao",5]},"q2":{"type":"regions","target":3,"coins":500,"xp":350,"bait":["sardinha",6]},"q3":{"type":"catch_rare","target":2,"coins":1400,"xp":800,"bait":null},"q4":{"type":"species","target":15,"coins":3200,"xp":1600,"bait":null},"q5":{"type":"mutation","target":1,"coins":4000,"xp":2100,"bait":["cristalina",5]},"q6":{"type":"legendary","target":1,"coins":14000,"xp":6000,"bait":null},"vq1":{"type":"vertigo_enter","target":1,"coins":18000,"xp":7500,"bait":["abissal",8]},"vq2":{"type":"vertigo_catch","target":1,"coins":24000,"xp":9500,"bait":null},"vq3":{"type":"vertigo_pockets","target":2,"coins":30000,"xp":11000,"bait":["espectral",6]},"vq4":{"type":"vertigo_catch","target":8,"coins":45000,"xp":16000,"bait":null},"vq5":{"type":"vertigo_rare","target":3,"coins":65000,"xp":22000,"bait":["lendaria",5]},"vq6":{"type":"vertigo_species","target":10,"coins":95000,"xp":32000,"bait":null},"vq7":{"type":"vertigo_legend","target":1,"coins":145000,"xp":48000,"bait":null},"vq8":{"type":"vertigo_species","target":16,"coins":220000,"xp":75000,"bait":null}},"matQuests":{"mq_tempestade":{"region":"tempestades","kind":"fishRarity","rarity":"Raro","mat":null,"qty":3,"rewardMat":"nucleo_tempestade","rewardQty":1,"cooldownMs":21600000},"mq_santuario":{"region":"santuario","kind":"material","rarity":null,"mat":"areia_dourada","qty":5,"rewardMat":"osso_leviata","rewardQty":1,"cooldownMs":43200000},"mq_abismo":{"region":"abismo","kind":"fishRarity","rarity":"Epico","mat":null,"qty":2,"rewardMat":"ambar_abissal","rewardQty":1,"cooldownMs":21600000},"mq_fantasma":{"region":"fantasma","kind":"material","rarity":null,"mat":"concha_ressonante","qty":4,"rewardMat":"fio_espectral","rewardQty":1,"cooldownMs":21600000},"mq_cristalina":{"region":"cristalina","kind":"fishRarity","rarity":"Raro","mat":null,"qty":3,"rewardMat":"escama_cristalina","rewardQty":2,"cooldownMs":14400000},"mq_porto":{"region":"porto","kind":"material","rarity":null,"mat":"madeira_flutuante","qty":4,"rewardMat":"concha_ressonante","rewardQty":2,"cooldownMs":7200000}},"merchant":{"porto":[["bait","minhoca",5,32],["bait","larva",5,56],["mat","madeira_flutuante",1,990],["mat","fibra_palmeira",1,880]],"palmeiras":[["bait","larva",5,60],["bait","alga",5,120],["mat","fibra_palmeira",1,770],["mat","concha_ressonante",1,2860]],"recife":[["bait","camarao",5,180],["mat","concha_ressonante",1,2640],["mat","coral_arcano",1,9900]],"naufragios":[["bait","sardinha",5,260],["mat","madeira_flutuante",1,770],["potion","luck_1",1,450]],"vulcanica":[["bait","vulcanica",5,900],["mat","cinza_vulcanica",1,3520],["potion","lure_1",1,450]],"glacial":[["bait","glacial",5,900],["mat","minerio_gelido",1,3740],["potion","xp_1",1,450]],"submersa":[["bait","alga",5,110],["mat","coral_arcano",1,9350],["mat","fibra_palmeira",1,825]],"cristalina":[["bait","cristalina",5,1100],["mat","escama_cristalina",1,15400],["potion","luck_2",1,1400]],"tempestades":[["bait","magnetica",5,700],["mat","madeira_flutuante",1,935],["potion","lure_2",1,1400]],"abismo":[["bait","abissal",5,1600],["mat","ambar_abissal",1,57200],["potion","luck_2",1,1500]],"fantasma":[["bait","espectral",5,1800],["bait","luminosa",5,800],["mat","fio_espectral",1,52800]],"santuario":[["bait","lendaria",3,6000],["mat","osso_leviata",1,264000],["potion","luck_3",1,4200]],"atlantida":[["bait","abissal",5,1500],["mat","oricalco",1,198000],["potion","xp_3",1,4200]],"celestial":[["bait","luminosa",5,750],["mat","fragmento_est",1,71500],["potion","lure_3",1,4200]],"fenda_vulc":[["bait","vulcanica",5,850],["mat","cinza_vulcanica",1,3300],["mat","minerio_magma",1,57200]],"cemiterio":[["bait","espectral",5,1700],["mat","fio_espectral",1,50600],["mat","essencia_fant",1,57200]]},"regionDrops":{"porto":[["madeira_flutuante",5],["fibra_palmeira",4],["areia_dourada",3]],"palmeiras":[["fibra_palmeira",5],["concha_ressonante",3],["areia_dourada",4]],"recife":[["concha_ressonante",4],["coral_arcano",3],["areia_dourada",3]],"naufragios":[["madeira_flutuante",6],["perola",2]],"vulcanica":[["cinza_vulcanica",5],["minerio_magma",2]],"glacial":[["minerio_gelido",6],["perola",2]],"submersa":[["coral_arcano",4],["fibra_palmeira",3],["madeira_flutuante",3]],"cristalina":[["escama_cristalina",5],["fragmento_est",2]],"tempestades":[["nucleo_tempestade",3],["madeira_flutuante",4]],"abismo":[["ambar_abissal",3],["perola",3]],"fantasma":[["fio_espectral",3],["essencia_fant",3]],"santuario":[["osso_leviata",2],["areia_dourada",3],["perola",2]],"atlantida":[["oricalco",2],["perola",3],["escama_cristalina",2]],"celestial":[["fragmento_est",3],["escama_cristalina",3]],"fenda_vulc":[["cinza_vulcanica",4],["minerio_magma",3]],"cemiterio":[["fio_espectral",3],["essencia_fant",3],["madeira_flutuante",3]],"vertigo":[["fio_espectral",3],["ambar_abissal",3],["perola",2]],"ocean":[["madeira_flutuante",4],["concha_ressonante",2],["areia_dourada",2]]},"mutations":[{"id":"none","name":"Normal","mult":1,"chance":0,"weightMult":1},{"id":"brilhante","name":"Brilhante","mult":1.5,"chance":0.09,"weightMult":1},{"id":"shiny","name":"Shiny","mult":1.8,"chance":0.02,"weightMult":1},{"id":"sparkling","name":"Sparkling","mult":2.4,"chance":0.012,"weightMult":1},{"id":"dourado","name":"Dourado","mult":2.2,"chance":0.055,"weightMult":1},{"id":"albino","name":"Albino","mult":2,"chance":0.045,"weightMult":1},{"id":"darkened","name":"Darkened","mult":2.6,"chance":0.01,"weightMult":1.1},{"id":"cristalino","name":"Cristalino","mult":2.6,"chance":0.038,"weightMult":1},{"id":"eletrico","name":"Electric","mult":3,"chance":0.028,"weightMult":1},{"id":"congelado","name":"Congelado","mult":3.2,"chance":0.022,"weightMult":1},{"id":"translucent","name":"Translucent","mult":3.4,"chance":0.004,"weightMult":0.9},{"id":"flamejante","name":"Flamejante","mult":3.5,"chance":0.018,"weightMult":1},{"id":"purified","name":"Purified","mult":3.8,"chance":0.003,"weightMult":0.95},{"id":"espectral","name":"Espectral","mult":4.2,"chance":0.012,"weightMult":1},{"id":"chaotic","name":"Chaotic","mult":4.5,"chance":0,"weightMult":1},{"id":"sombrio","name":"Sombrio","mult":4.8,"chance":0.008,"weightMult":1},{"id":"perolado","name":"Perolado","mult":5.4,"chance":0.006,"weightMult":1},{"id":"sanguine","name":"Sanguine","mult":5.5,"chance":0,"weightMult":1.15},{"id":"celestial","name":"Celestial","mult":6.2,"chance":0.004,"weightMult":1},{"id":"atlante","name":"Atlante","mult":6.5,"chance":0,"weightMult":1},{"id":"cosmico","name":"Cósmico","mult":7.5,"chance":0.0025,"weightMult":1},{"id":"estelar","name":"Estelar","mult":8.2,"chance":0.002,"weightMult":1},{"id":"abissal","name":"Abyssal","mult":9,"chance":0.0015,"weightMult":1},{"id":"ancestral","name":"Ancestral","mult":12,"chance":0.0008,"weightMult":1},{"id":"hexed","name":"Hexed","mult":3,"chance":0.005,"weightMult":1}],"enchants":{"abyssal":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"abyssal","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"blessed":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"blessed","lurePct":0.05,"progPct":0.05,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"breezed":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"breezed","lurePct":0.2,"progPct":0.1,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"chaotic":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"chaotic","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"chronos":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"chronos","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"clever":{"luckPct":0,"mutRel":0,"xpMult":2.25,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"controlled":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0.15,"resPct":0,"distAdd":0,"baitEff":0},"divine":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0.25,"progPct":0,"ctrlAdd":0,"resPct":0.2,"distAdd":0,"baitEff":0},"flashline":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"flashline","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"ghastly":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0.1,"maxKgAdd":0,"durabilityAdd":0,"special":"ghastly","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"hasty":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0.55,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"hunter":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"insight":{"luckPct":0,"mutRel":0,"xpMult":1.5,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"insight","lurePct":0.3,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"long":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0.15,"ctrlAdd":0,"resPct":0.35,"distAdd":150,"baitEff":0},"lucky":{"luckPct":0.25,"mutRel":0.5,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0.15,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"momentum":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"momentum","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"mutated":{"luckPct":0,"mutRel":0.9,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"noir":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.2,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"noir","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"quality":{"luckPct":0.2,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0.2,"progPct":0.05,"ctrlAdd":0,"resPct":0.1,"distAdd":0,"baitEff":0},"resilient":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0.35,"distAdd":0,"baitEff":0},"sacrificial":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"sacrificial","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"scavenger":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"scavenger","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"scrapper":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"scrapper","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0.25},"sea_king":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1.3,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"steady":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0,"progPct":0.2,"ctrlAdd":0.05,"resPct":0,"distAdd":0,"baitEff":0},"storming":{"luckPct":0.5,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"storming","lurePct":0.25,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"swift":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":null,"lurePct":0.3,"progPct":0.1,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0},"unbreakable":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":10000,"durabilityAdd":50,"special":null,"lurePct":0,"progPct":0,"ctrlAdd":0.1,"resPct":0,"distAdd":0,"baitEff":0},"wormhole":{"luckPct":0,"mutRel":0,"xpMult":1,"weightMult":1,"dupAdd":0,"maxKgAdd":0,"durabilityAdd":0,"special":"wormhole","lurePct":0,"progPct":0,"ctrlAdd":0,"resPct":0,"distAdd":0,"baitEff":0}},"regions":{"porto":{"req":1,"x":0,"y":0,"radius":405},"palmeiras":{"req":5,"x":2360,"y":-1280,"radius":435},"recife":{"req":10,"x":2070,"y":2070,"radius":370},"naufragios":{"req":15,"x":-2260,"y":1870,"radius":420},"vulcanica":{"req":20,"x":4390,"y":2190,"radius":465},"glacial":{"req":25,"x":-4280,"y":-2430,"radius":480},"submersa":{"req":30,"x":-2190,"y":-2260,"radius":390},"cristalina":{"req":35,"x":3230,"y":-3810,"radius":410},"tempestades":{"req":40,"x":-4570,"y":2430,"radius":440},"abismo":{"req":45,"x":460,"y":4570,"radius":450},"fantasma":{"req":50,"x":-820,"y":-4570,"radius":405},"santuario":{"req":60,"x":5030,"y":-1390,"radius":495},"atlantida":{"req":68,"x":-6490,"y":-5340,"radius":525},"celestial":{"req":75,"x":6800,"y":-6220,"radius":510},"fenda_vulc":{"req":72,"x":6990,"y":5640,"radius":520},"cemiterio":{"req":62,"x":-6700,"y":5730,"radius":535}},"titles":["novato","rei_pesca","cacador_lendas","explorador_ab","guardiao_atl","domador_prof","mestre_oceanos","guardiao_arcos","quarto_convidado","ouvinte_mare","leitor_carta"],"achievements":["ach_primeiro","ach_50","ach_250","ach_1000","ach_esp10","ach_esp50","ach_esp100","ach_esp200","ach_raro","ach_epico","ach_lendario","ach_mitico","ach_exotico","ach_secreto","ach_reliquia","ach_mutacao","ach_perfeito10","ach_venda10k","ach_venda100k","ach_venda1m","ach_nv10","ach_nv25","ach_nv50","ach_nv75","ach_nv100","ach_reg4","ach_reg8","ach_reg16","ach_chefe1","ach_chefe5","ach_vertigo1","ach_vertigo25","ach_aurora","ach_evento","ach_evento10","ach_contrato1","ach_contrato10","ach_fav1","ach_fav5","ach_peso100","ach_peso500","ach_disc1","ach_disc8","ach_disc16","ach_mist1","ach_mist3","ach_cri6","ach_coop1","ach_mist4","ach_obs6","ach_bestiario218"],"fishExtra":{"fish_1":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_2":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_3":["minhoca","Dia","Ensolarado","Primavera","school"],"fish_4":["minhoca","Manhã","Qualquer","Qualquer","dart"],"fish_5":["camarao","Dia","Qualquer","Verão","predator"],"fish_6":["alga","Tarde","Ensolarado","Qualquer","dart"],"fish_7":["camarao","Dia","Qualquer","Primavera","school"],"fish_8":["larva","Manhã","Nublado","Outono","serpent"],"fish_9":["sardinha","Tarde","Qualquer","Verão","predator"],"fish_10":["peixe_peq","Amanhecer","Ensolarado","Verão","dart"],"fish_11":["camarao","Pôr do sol","Ensolarado","Primavera","dart"],"fish_12":["luminosa","Noite","Neblina","Outono","predator"],"fish_13":["lendaria","Amanhecer","Ensolarado","Primavera","leviathan"],"fish_14":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_15":["alga","Dia","Ensolarado","Verão","school"],"fish_16":["larva","Dia","Ensolarado","Qualquer","school"],"fish_17":["alga","Manhã","Ensolarado","Primavera","school"],"fish_18":["alga","Dia","Ensolarado","Verão","dart"],"fish_19":["camarao","Dia","Ensolarado","Verão","school"],"fish_20":["sardinha","Tarde","Ensolarado","Verão","predator"],"fish_21":["sardinha","Manhã","Ensolarado","Verão","dart"],"fish_22":["lula","Tarde","Ventania","Verão","predator"],"fish_23":["camarao","Pôr do sol","Ensolarado","Primavera","ray"],"fish_24":["peixe_peq","Meio-dia","Ensolarado","Verão","predator"],"fish_25":["lendaria","Pôr do sol","Ensolarado","Verão","leviathan"],"fish_26":["espectral","Amanhecer","Ensolarado","Primavera","jelly"],"fish_27":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_28":["larva","Dia","Ensolarado","Qualquer","school"],"fish_29":["larva","Manhã","Ensolarado","Primavera","school"],"fish_30":["alga","Dia","Ensolarado","Verão","dart"],"fish_31":["larva","Manhã","Ensolarado","Primavera","seahorse"],"fish_32":["camarao","Pôr do sol","Qualquer","Verão","predator"],"fish_33":["camarao","Tarde","Nublado","Outono","octopus"],"fish_34":["sardinha","Tarde","Qualquer","Verão","predator"],"fish_35":["peixe_peq","Noite","Qualquer","Verão","serpent"],"fish_36":["luminosa","Amanhecer","Ensolarado","Primavera","serpent"],"fish_37":["alga","Meio-dia","Ensolarado","Verão","turtle"],"fish_38":["cristalina","Pôr do sol","Ensolarado","Primavera","serpent"],"fish_39":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_40":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_41":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_42":["minhoca","Qualquer","Nublado","Qualquer","crab"],"fish_43":["camarao","Tarde","Nublado","Outono","dart"],"fish_44":["sardinha","Noite","Nublado","Qualquer","serpent"],"fish_45":["camarao","Dia","Qualquer","Outono","puffer"],"fish_46":["sardinha","Tarde","Ventania","Verão","predator"],"fish_47":["luminosa","Noite","Neblina","Outono","octopus"],"fish_48":["magnetica","Noite","Chuvoso","Outono","serpent"],"fish_49":["lula","Noite","Tempestade","Outono","octopus"],"fish_50":["magnetica","Madrugada","Neblina","Outono","leviathan"],"fish_51":["espectral","Noite","Neblina","Inverno","serpent"],"fish_52":["lendaria","Madrugada","Tempestade","Outono","crab"],"fish_53":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_54":["larva","Dia","Ensolarado","Verão","school"],"fish_55":["camarao","Qualquer","Qualquer","Verão","crab"],"fish_56":["vulcanica","Meio-dia","Ensolarado","Verão","dart"],"fish_57":["vulcanica","Dia","Ensolarado","Verão","school"],"fish_58":["vulcanica","Tarde","Ensolarado","Verão","serpent"],"fish_59":["vulcanica","Meio-dia","Ensolarado","Verão","predator"],"fish_60":["vulcanica","Pôr do sol","Ensolarado","Verão","serpent"],"fish_61":["sardinha","Meio-dia","Ensolarado","Verão","predator"],"fish_62":["lendaria","Tarde","Ensolarado","Verão","serpent"],"fish_63":["lendaria","Meio-dia","Ensolarado","Verão","ray"],"fish_64":["vulcanica","Pôr do sol","Ventania","Verão","leviathan"],"fish_65":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_66":["minhoca","Qualquer","Nevasca","Inverno","dart"],"fish_67":["minhoca","Manhã","Nublado","Inverno","school"],"fish_68":["camarao","Dia","Nublado","Inverno","school"],"fish_69":["glacial","Manhã","Nevasca","Inverno","dart"],"fish_70":["camarao","Amanhecer","Nublado","Outono","dart"],"fish_71":["sardinha","Tarde","Nevasca","Inverno","predator"],"fish_72":["cristalina","Noite","Nevasca","Inverno","dart"],"fish_73":["lula","Amanhecer","Nevasca","Inverno","predator"],"fish_74":["sardinha","Dia","Nevasca","Inverno","predator"],"fish_75":["glacial","Noite","Nevasca","Inverno","leviathan"],"fish_76":["espectral","Madrugada","Nevasca","Inverno","serpent"],"fish_77":["glacial","Noite","Nevasca","Inverno","leviathan"],"fish_78":["lendaria","Madrugada","Nevasca","Inverno","leviathan"],"fish_79":["alga","Qualquer","Qualquer","Qualquer","dart"],"fish_80":["alga","Dia","Chuvoso","Primavera","school"],"fish_81":["minhoca","Tarde","Chuvoso","Primavera","dart"],"fish_82":["larva","Manhã","Chuvoso","Primavera","school"],"fish_83":["camarao","Tarde","Nublado","Verão","predator"],"fish_84":["peixe_peq","Dia","Chuvoso","Primavera","predator"],"fish_85":["alga","Amanhecer","Neblina","Primavera","dart"],"fish_86":["luminosa","Noite","Chuvoso","Outono","serpent"],"fish_87":["alga","Amanhecer","Chuvoso","Primavera","leviathan"],"fish_88":["lendaria","Dia","Chuvoso","Primavera","serpent"],"fish_89":["espectral","Amanhecer","Neblina","Primavera","jelly"],"fish_90":["alga","Tarde","Chuvoso","Primavera","octopus"],"fish_91":["lendaria","Amanhecer","Chuvoso","Primavera","jelly"],"fish_92":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_93":["cristalina","Qualquer","Qualquer","Qualquer","school"],"fish_94":["larva","Qualquer","Qualquer","Qualquer","dart"],"fish_95":["cristalina","Noite","Qualquer","Qualquer","school"],"fish_96":["luminosa","Qualquer","Qualquer","Outono","dart"],"fish_97":["cristalina","Noite","Qualquer","Inverno","serpent"],"fish_98":["cristalina","Madrugada","Qualquer","Qualquer","ray"],"fish_99":["cristalina","Noite","Qualquer","Inverno","serpent"],"fish_100":["magnetica","Qualquer","Qualquer","Qualquer","crab"],"fish_101":["cristalina","Noite","Qualquer","Inverno","leviathan"],"fish_102":["espectral","Madrugada","Qualquer","Qualquer","jelly"],"fish_103":["cristalina","Meio-dia","Ensolarado","Primavera","ray"],"fish_104":["lendaria","Madrugada","Qualquer","Inverno","leviathan"],"fish_105":["minhoca","Qualquer","Tempestade","Qualquer","dart"],"fish_106":["minhoca","Tarde","Ventania","Outono","school"],"fish_107":["larva","Dia","Ventania","Verão","ray"],"fish_108":["sardinha","Tarde","Chuvoso","Outono","dart"],"fish_109":["magnetica","Noite","Tempestade","Outono","ray"],"fish_110":["sardinha","Tarde","Tempestade","Outono","predator"],"fish_111":["peixe_peq","Noite","Tempestade","Outono","predator"],"fish_112":["lula","Noite","Tempestade","Outono","leviathan"],"fish_113":["magnetica","Noite","Tempestade","Inverno","serpent"],"fish_114":["lendaria","Tarde","Tempestade","Outono","ray"],"fish_115":["espectral","Noite","Tempestade","Outono","jelly"],"fish_116":["lendaria","Madrugada","Tempestade","Inverno","leviathan"],"fish_117":["lendaria","Noite","Tempestade","Outono","leviathan"],"fish_118":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_119":["luminosa","Noite","Qualquer","Qualquer","predator"],"fish_120":["luminosa","Noite","Qualquer","Qualquer","lantern"],"fish_121":["lula","Noite","Qualquer","Inverno","predator"],"fish_122":["peixe_peq","Madrugada","Qualquer","Qualquer","predator"],"fish_123":["abissal","Noite","Qualquer","Outono","serpent"],"fish_124":["abissal","Madrugada","Qualquer","Inverno","octopus"],"fish_125":["luminosa","Noite","Neblina","Inverno","serpent"],"fish_126":["abissal","Madrugada","Qualquer","Inverno","leviathan"],"fish_127":["abissal","Noite","Tempestade","Inverno","serpent"],"fish_128":["abissal","Madrugada","Qualquer","Inverno","leviathan"],"fish_129":["lula","Noite","Qualquer","Inverno","octopus"],"fish_130":["lendaria","Madrugada","Tempestade","Inverno","leviathan"],"fish_131":["minhoca","Noite","Neblina","Qualquer","jelly"],"fish_132":["espectral","Noite","Neblina","Outono","dart"],"fish_133":["luminosa","Noite","Neblina","Qualquer","jelly"],"fish_134":["espectral","Noite","Neblina","Outono","school"],"fish_135":["espectral","Madrugada","Neblina","Outono","ray"],"fish_136":["espectral","Noite","Neblina","Outono","predator"],"fish_137":["espectral","Madrugada","Neblina","Outono","jelly"],"fish_138":["espectral","Noite","Neblina","Inverno","serpent"],"fish_139":["espectral","Madrugada","Neblina","Outono","leviathan"],"fish_140":["espectral","Noite","Neblina","Inverno","leviathan"],"fish_141":["espectral","Madrugada","Neblina","Outono","predator"],"fish_142":["lendaria","Noite","Neblina","Outono","ray"],"fish_143":["lendaria","Madrugada","Neblina","Inverno","leviathan"],"fish_144":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_145":["alga","Dia","Ensolarado","Primavera","school"],"fish_146":["camarao","Manhã","Ensolarado","Primavera","school"],"fish_147":["peixe_peq","Dia","Ensolarado","Verão","predator"],"fish_148":["luminosa","Meio-dia","Ensolarado","Verão","ray"],"fish_149":["cristalina","Amanhecer","Ensolarado","Primavera","ray"],"fish_150":["lendaria","Pôr do sol","Ensolarado","Verão","serpent"],"fish_151":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_152":["lendaria","Noite","Ensolarado","Primavera","leviathan"],"fish_153":["lula","Noite","Tempestade","Outono","octopus"],"fish_154":["lendaria","Madrugada","Ensolarado","Inverno","leviathan"],"fish_155":["lendaria","Pôr do sol","Tempestade","Verão","leviathan"],"fish_156":["lendaria","Amanhecer","Ensolarado","Primavera","leviathan"],"fish_157":["luminosa","Qualquer","Qualquer","Qualquer","lantern"],"fish_158":["abissal","Qualquer","Qualquer","Qualquer","dart"],"fish_159":["espectral","Qualquer","Qualquer","Qualquer","crab"],"fish_160":["espectral","Qualquer","Qualquer","Qualquer","dart"],"fish_161":["cristalina","Qualquer","Qualquer","Qualquer","serpent"],"fish_162":["abissal","Qualquer","Qualquer","Qualquer","octopus"],"fish_163":["cristalina","Qualquer","Qualquer","Qualquer","jelly"],"fish_164":["abissal","Qualquer","Qualquer","Qualquer","predator"],"fish_165":["cristalina","Qualquer","Qualquer","Qualquer","rune"],"fish_166":["abissal","Qualquer","Qualquer","Qualquer","ray"],"fish_167":["abissal","Qualquer","Qualquer","Qualquer","serpent"],"fish_168":["espectral","Qualquer","Qualquer","Qualquer","octopus"],"fish_169":["abissal","Qualquer","Qualquer","Qualquer","leviathan"],"fish_170":["lendaria","Qualquer","Qualquer","Qualquer","leviathan"],"fish_171":["espectral","Qualquer","Qualquer","Qualquer","rune"],"fish_172":["lendaria","Qualquer","Qualquer","Qualquer","abyss_heart"],"serpente_ancia":["espectral","Qualquer","Qualquer","Qualquer","serpente_ancia"],"fish_174":["magnetica","Qualquer","Qualquer","Qualquer","dart"],"fish_175":["alga","Dia","Ensolarado","Primavera","school"],"fish_176":["cristalina","Manhã","Ensolarado","Verão","school"],"fish_177":["alga","Dia","Ensolarado","Primavera","turtle"],"fish_178":["cristalina","Tarde","Qualquer","Verão","crab"],"fish_179":["lendaria","Amanhecer","Ensolarado","Primavera","serpent"],"fish_180":["abissal","Noite","Qualquer","Inverno","predator"],"fish_181":["lendaria","Tarde","Tempestade","Outono","predator"],"fish_182":["lendaria","Meio-dia","Ensolarado","Verão","leviathan"],"fish_183":["lendaria","Amanhecer","Ensolarado","Primavera","relic_stone"],"fish_184":["larva","Qualquer","Qualquer","Qualquer","jelly"],"fish_185":["larva","Dia","Ensolarado","Primavera","ray"],"fish_186":["cristalina","Amanhecer","Ensolarado","Primavera","school"],"fish_187":["luminosa","Meio-dia","Ensolarado","Verão","ray"],"fish_188":["cristalina","Noite","Ensolarado","Inverno","serpent"],"fish_189":["lendaria","Amanhecer","Ventania","Primavera","leviathan"],"fish_190":["lendaria","Tarde","Ensolarado","Verão","serpent"],"fish_191":["espectral","Noite","Ensolarado","Inverno","leviathan"],"fish_192":["lendaria","Amanhecer","Ensolarado","Primavera","ray"],"fish_193":["lendaria","Meio-dia","Ensolarado","Verão","relic_stone"],"fish_194":["minhoca","Qualquer","Qualquer","Qualquer","dart"],"fish_195":["vulcanica","Qualquer","Qualquer","Verão","dart"],"fish_196":["vulcanica","Qualquer","Qualquer","Verão","crab"],"fish_197":["vulcanica","Tarde","Ensolarado","Verão","serpent"],"fish_198":["sardinha","Meio-dia","Ensolarado","Verão","predator"],"fish_199":["vulcanica","Pôr do sol","Ventania","Verão","octopus"],"fish_200":["lendaria","Meio-dia","Ensolarado","Verão","predator"],"fish_201":["lendaria","Noite","Tempestade","Verão","leviathan"],"fish_202":["lendaria","Meio-dia","Ensolarado","Verão","ray"],"fish_203":["lendaria","Pôr do sol","Ensolarado","Verão","relic_stone"],"fish_204":["magnetica","Qualquer","Neblina","Qualquer","serpent"],"fish_205":["espectral","Noite","Neblina","Outono","lantern"],"fish_206":["camarao","Tarde","Neblina","Outono","octopus"],"fish_207":["espectral","Noite","Neblina","Outono","predator"],"fish_208":["espectral","Madrugada","Neblina","Inverno","ray"],"fish_209":["abissal","Noite","Tempestade","Outono","leviathan"],"fish_210":["lula","Noite","Tempestade","Outono","octopus"],"fish_211":["espectral","Madrugada","Neblina","Inverno","leviathan"],"fish_212":["espectral","Noite","Neblina","Outono","serpent"],"fish_213":["lendaria","Madrugada","Tempestade","Outono","relic_stone"],"evento_cardume":["sardinha","Qualquer","Qualquer","Qualquer","predator"],"evento_isonade":["lula","Qualquer","Qualquer","Qualquer","predator"],"evento_bioluminescente":["luminosa","Noite","Qualquer","Qualquer","octopus"],"evento_criatura_rara":["lendaria","Qualquer","Qualquer","Qualquer","leviathan"],"relic_encantada":["lendaria","Qualquer","Qualquer","Qualquer","relic_stone"]}};
+const PROTOCOL = 19; // v18.4: cliente v18.4.0 (protocol 18 = erro claro)
 const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authoritative',
   'coop-boss', 'group-expedition', 'tournament', 'collab-missions',
   'world-event-meter', 'guilds', 'pending-claims',
@@ -2715,7 +2847,12 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   'catch-ticket-states', 'catch-cancel', 'catch-status',
   'catch-schedule-window', 'catch-challenge', 'competitive-eligibility',
   // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
-  'auto-identity', 'profile-auto-sync'];
+  'auto-identity', 'profile-auto-sync',
+  // v18.4: modelo matemático único, máquina de estados, casco autoritativo,
+  // recuperação determinística de amostras, tickets persistidos
+  'single-math-model', 'catch-state-machine', 'sample-recovery',
+  'canonical-weight', 'boat-hull-authoritative', 'ticket-persistence',
+  'protocol-19'];
 const RARITY_ORDER = ['Lixo', 'Comum', 'Incomum', 'Raro', 'MuitoRaro', 'Epico',
   'Lendario', 'Mitico', 'Exotico', 'Secreto', 'Reliquia'];
 const RARITY_RANK = Object.fromEntries(RARITY_ORDER.map((r, i) => [r, i]));
@@ -2753,43 +2890,201 @@ const CHEST_MATS = [['perola', 1], ['coral_arcano', 2], ['fragmento_est', 2],
   ['areia_dourada', 3], ['escama_cristalina', 1], ['minerio_gelido', 2], ['cinza_vulcanica', 2]];
 const MUT_BY_ID = new Map(CAT.mutations.map(m => [m.id, m]));
 const MUT_BY_NAME = new Map(CAT.mutations.map(m => [m.name, m]));
-// Passivas de vara relevantes ao sorteio (réplica simplificada e declarada
-// de getEffectiveStats: luckMult/mutationAdd/xpMult/coinMult/duplicateAdd/
-// maxKgMult/rareWeights/specialValueMult; controle/progresso/lure ficam no
-// cliente porque não mudam o peixe sorteado).
+// Passivas de vara: réplica COMPLETA de getEffectiveStats do cliente
+// (v18.4 modelo matemático único — nada de tabela simplificada: progresso,
+// controle, movimento do peixe, espera/lure, sorte, mutação, XP, moedas,
+// duplicação, peso máximo e pesos raros saem da MESMA tabela do solo).
+// ctx: {night, region (id da região da boia), weather, vertigo, aurora}.
+// Cliente testa nome da região (marinha: /recife|palmeira|tropical/;
+// vulcânica/magma: /magma|vulc/): os ids equivalentes são recife/palmeiras
+// e vulcanica/fenda_vulc (Ilha Vulcânica e Fenda Vulcânica).
 function rodPassive(rodId, ctx) {
-  const p = { luckMult: 1, mutationAdd: 0, xpMult: 1, coinMult: 1, duplicateAdd: 0,
-    maxKgMult: 1, rareWeights: {}, specialValueMult: 1 };
-  const night = ctx.night, region = ctx.region, weather = ctx.weather;
-  switch (rodId) {
-    case 'madeira': p.coinMult = 1.05; break;
-    case 'pescador': p.xpMult = 1.10; break;
-    case 'marinha': if (region === 'recife' || region === 'palmeiras') p.luckMult = 1.18; break;
-    case 'cristal': p.mutationAdd = 0.20; break;
-    case 'vulcanica': case 'magma_rod':
-      if (region === 'vulcanica' || region === 'fenda_vulc') p.luckMult = 1.22; break;
-    case 'fantasma': if (night) p.luckMult = 1.22; break;
-    case 'tempestades': if (/tempestade/i.test(weather)) p.luckMult = 1.20; break;
-    case 'profundezas': if (ctx.vertigo) p.luckMult = 1.20; break;
-    case 'lunar': if (night) { p.luckMult = 1.25; p.mutationAdd = 0.04; } break;
-    case 'solar': p.mutationAdd = 0.08; break;
-    case 'eclipse': p.rareWeights = { Mitico: 1.18, Lendario: 1.12 }; break;
-    case 'abissal': if (ctx.vertigo) p.luckMult = 1.16; break;
-    case 'espectral': p.duplicateAdd = 0.18; break;
-    case 'draconica': p.maxKgMult = 1.12; break;
-    case 'prismatica': p.mutationAdd = 0.28; break;
-    case 'celestial': p.rareWeights = { Mitico: 1.28 }; break;
-    case 'leviata': p.maxKgMult = 1.18; p.rareWeights = { Lendario: 1.12 }; break;
-    case 'estrelas': p.mutationAdd = 0.10; break;
-    case 'abismo_et': if (ctx.vertigo) p.rareWeights = { Secreto: 1.25 }; break;
-    case 'rei_mares': p.specialValueMult = 1.40; break;
-    case 'primordial': p.xpMult = 1.12; p.rareWeights = { Exotico: 1.12 }; break;
-    case 'espectro_nav': if (region === 'cemiterio') p.luckMult = 1.22; break;
-    case 'mare_faminta': break; // material 12% tratado na captura
-    case 'farol': if (night || ctx.aurora) {
-      p.rareWeights = { Lendario: 1.25, Mitico: 1.25, Exotico: 1.25, Secreto: 1.25 }; } break;
+  const rod = CAT.rods[rodId] || {};
+  const p = { luckMult: 1, lureMult: 1, controlMult: 1, resilienceAdd: 0,
+    progressMult: 1, mutationAdd: 0, xpMult: 1, coinMult: 1,
+    fishMotionMult: 1, waitMult: 1, duplicateAdd: 0, maxKgMult: 1,
+    distMult: 1, rareWeights: {}, specialValueMult: 1 };
+  const night = ctx.night, region = ctx.region, weather = ctx.weather || '';
+  const id = rodId;
+  if (id === 'madeira') p.coinMult = 1.05;
+  if (id === 'bambu') p.waitMult = 0.82;
+  if (id === 'pescador') p.xpMult = 1.10;
+  if (id === 'reforcada') p.progressMult = 1.05;
+  if (id === 'carbono') p.progressMult = 1.10;
+  if (id === 'marinha' && (region === 'recife' || region === 'palmeiras')) p.luckMult = 1.18;
+  if (id === 'mares') { p.progressMult = 1.08; p.lureMult = 1.06; }
+  if (id === 'cristal') p.mutationAdd = 0.20;
+  if (id === 'glacial') p.fishMotionMult = 0.78;
+  if ((id === 'vulcanica' || id === 'magma_rod') &&
+      (region === 'vulcanica' || region === 'fenda_vulc')) {
+    p.luckMult = 1.22; if (id === 'vulcanica') p.progressMult = 1.10;
   }
+  if (id === 'eletrica') p.progressMult = 1.10;
+  if (id === 'fantasma' && night) p.luckMult = 1.22;
+  if (id === 'tempestades' && /tempestade|trovoada/i.test(weather)) p.luckMult = 1.20;
+  if (id === 'guardiao') p.progressMult = 1.05;
+  if (id === 'profundezas' && ctx.vertigo) p.luckMult = 1.20;
+  if (id === 'lunar' && night) { p.luckMult = 1.25; p.mutationAdd = 0.04; }
+  if (id === 'solar') p.mutationAdd = 0.08;
+  if (id === 'eclipse') { p.rareWeights.Mitico = 1.18; p.rareWeights.Lendario = 1.12; }
+  if (id === 'abissal' && ctx.vertigo) p.luckMult = 1.16;
+  if (id === 'espectral') p.duplicateAdd = 0.18;
+  if (id === 'draconica') p.maxKgMult = 1.12;
+  if (id === 'prismatica') p.mutationAdd = 0.28;
+  if (id === 'celestial') p.rareWeights.Mitico = 1.28;
+  if (id === 'leviata') { p.maxKgMult = 1.18; p.rareWeights.Lendario = 1.12; }
+  if (id === 'vertigem' && ctx.vertigo) p.controlMult = 1.08;
+  if (id === 'oceano') { p.lureMult = 1.10; p.progressMult = 1.05; }
+  if (id === 'estrelas') p.mutationAdd = 0.10;
+  if (id === 'abismo_et' && ctx.vertigo) p.rareWeights.Secreto = 1.25;
+  if (id === 'rei_mares') p.specialValueMult = 1.40;
+  if (id === 'cronos') { p.waitMult = 0.86; p.progressMult = 1.06; }
+  if (id === 'primordial') { p.xpMult = 1.12; p.rareWeights.Exotico = 1.12; }
+  if (id === 'espectro_nav' && region === 'cemiterio') p.luckMult = 1.22;
+  if (id === 'relampago_preso' && (weather === 'Tempestade' || weather === 'Chuvoso')) p.controlMult = 1.12;
+  if (id === 'espelho_calmo') { p.fishMotionMult = 0.65; p.progressMult = 0.90; }
+  if (id === 'farol') {
+    if (night || ctx.aurora) {
+      p.rareWeights.Lendario = 1.25; p.rareWeights.Mitico = 1.25;
+      p.rareWeights.Exotico = 1.25; p.rareWeights.Secreto = 1.25;
+    }
+    if (ctx.vertigo) p.controlMult = 1.10;
+  }
+  // Varas com passiva morta: +10% de progresso, mais nas mais valiosas (tier)
+  if (['madeira', 'reforcada', 'carbono', 'mares', 'vulcanica', 'eletrica',
+       'guardiao', 'oceano', 'cronos'].includes(id)) {
+    p.progressMult = Math.max(p.progressMult, 1.10 + ((rod.tier || 1) - 1) * 0.04);
+  }
+  // Varas tipo Relíquia: +40% de velocidade de progresso
+  if ((rod.cat || '').includes('Relíquia')) p.progressMult *= 1.40;
   return p;
+}
+// Atributos finais: MESMA fórmula de getEffectiveStats do cliente solo.
+// profile fornece nível, durabilidade, momentum, Hunt, poções ativas e
+// companheiro; ctx fornece noite/região/clima/Vertigo/Aurora do servidor.
+function effectiveStats(profile, rodId, baitId, enchantId, ctx) {
+  const rod = CAT.rods[rodId];
+  if (!rod) return null;
+  const rawBait = CAT.baits[baitId] || { luck: 0, lure: 0, ctrl: 0, res: 0, mut: 0 };
+  const ench = enchantId ? CAT.enchants[enchantId] : null;
+  const baitEffMult = 1 + ((ench && ench.baitEff) || 0);
+  const bait = { ...rawBait, luck: rawBait.luck * baitEffMult,
+    lure: rawBait.lure * baitEffMult, res: rawBait.res * baitEffMult,
+    mut: rawBait.mut * baitEffMult };
+  const rawCtrl = rod.ctrl + ((ench && ench.ctrlAdd) || 0) * 100;
+  const passive = rodPassive(rodId, ctx);
+  const weather = ctx.weather || '';
+  let eLuck = (ench && ench.luckPct) || 0, eLure = (ench && ench.lurePct) || 0;
+  let eProg = (ench && ench.progPct) || 0;
+  const eRes = (ench && ench.resPct) || 0;
+  if (ench && ench.special === 'breezed' && weather === 'Ventania') {
+    eLuck *= 2; eLure *= 2; eProg *= 2;
+  }
+  if (ench && ench.special === 'storming' &&
+      (weather === 'Chuvoso' || weather === 'Tempestade')) {
+    eLuck *= 1.5; eLure *= 1.5; // cliente NÃO multiplica eProg (storming)
+  }
+  const momentumPct = (ench && ench.special === 'momentum')
+    ? Math.min(0.40, (profile.momentumStacks || 0) * 0.05) : 0;
+  const durMax = 100 + ((ench && ench.durabilityAdd) || 0);
+  const durability = profile.rodDurability && profile.rodDurability[rodId] !== undefined
+    ? profile.rodDurability[rodId] : durMax;
+  const wornMult = durability <= 0 ? 0.75 : 1;
+  const t = ctx.nowMs || now();
+  const huntMult = profile.huntUntil > t ? 1.5 : 1;
+  const luckPotionMult = 1 + (profile.activePotions.luck &&
+    profile.activePotions.luck.until > t ? profile.activePotions.luck.bonus : 0);
+  const lurePotionMult = 1 + (profile.activePotions.lure &&
+    profile.activePotions.lure.until > t ? profile.activePotions.lure.bonus : 0);
+  const luckUniversal = (rod.luck + profile.level * 1.5) * passive.luckMult *
+    (1 + eLuck) * luckPotionMult * huntMult;
+  const luckPreferred = bait.luck || 0;
+  const baseLure = (rod.lure + bait.lure) * passive.lureMult;
+  const lureRaw = baseLure * (1 + eLure + momentumPct) * lurePotionMult * wornMult;
+  const lure = 100 - (100 - lureRaw) * (passive.waitMult || 1);
+  return {
+    rod, bait, ench, passive,
+    luck: luckUniversal + luckPreferred, luckUniversal, luckPreferred,
+    lure, lureRaw, lureEffective: Math.min(100, lure),
+    control: Math.min(0.92, (rawCtrl * passive.controlMult) / 100),
+    resilience: Math.max(5, (rod.res || 0) +
+      bait.res * (profile.companions && profile.companions.active === 'comp_engenheiro' ? 1.15 : 1) +
+      (eRes + momentumPct) * 40),
+    progSpeed: 0.165 * (1 + (rod.prog || 0) / 100) * passive.progressMult *
+      (1 + eProg + momentumPct) * wornMult,
+    rodProgressPct: Math.round(((1 + (rod.prog || 0) / 100) * passive.progressMult - 1) * 100),
+    mutChance: bait.mut / 100 + passive.mutationAdd,
+    mutRel: (ench && ench.mutRel) || 0,
+    maxKg: rod.maxKg * passive.maxKgMult + ((ench && ench.maxKgAdd) || 0),
+    dist: rod.dist * passive.distMult + ((ench && ench.distAdd) || 0),
+    weightMult: (ench && ench.weightMult) || 1,
+    durability, durabilityMax: durMax, momentumPct,
+    dupChance: Math.min(0.75, ((ench && ench.dupAdd) || 0) + passive.duplicateAdd),
+    fishMotionMult: passive.fishMotionMult,
+    xpMult: passive.xpMult * ((ench && ench.xpMult) || 1),
+    coinMult: passive.coinMult, specialValueMult: passive.specialValueMult,
+    rareWeights: passive.rareWeights,
+  };
+}
+// Comportamento por família (FISH_BEHAVIOR do cliente, idêntico).
+const FISH_BEHAVIOR = {
+  school: { timer: 0.62, swing: 0.62, spring: 1.25, vel: 0.95 },
+  dart: { timer: 0.8, swing: 1.25, spring: 1.5, vel: 1.2 },
+  predator: { timer: 1.15, swing: 1.45, spring: 1.35, vel: 1.1 },
+  serpent: { timer: 0.55, swing: 0.85, spring: 1.1, vel: 1.0 },
+  jelly: { timer: 1.7, swing: 0.55, spring: 0.6, vel: 0.6 },
+  ray: { timer: 1.5, swing: 1.3, spring: 0.55, vel: 0.75 },
+  octopus: { timer: 1.9, swing: 1.5, spring: 1.7, vel: 1.25 },
+  crab: { timer: 0.7, swing: 0.5, spring: 1.9, vel: 0.85 },
+  leviathan: { timer: 1.6, swing: 1.55, spring: 0.7, vel: 0.9 },
+  turtle: { timer: 1.6, swing: 0.8, spring: 0.6, vel: 0.65 },
+  seahorse: { timer: 1.1, swing: 0.6, spring: 0.9, vel: 0.7 },
+  puffer: { timer: 1.2, swing: 0.7, spring: 1.0, vel: 0.75 },
+  lantern: { timer: 0.9, swing: 1.0, spring: 1.3, vel: 1.05 },
+  rune: { timer: 1.2, swing: 1.2, spring: 1.45, vel: 1.0 },
+  abyss_heart: { timer: 1.0, swing: 0.9, spring: 1.2, vel: 1.0 },
+  relic_stone: { timer: 1.8, swing: 0.7, spring: 0.8, vel: 0.7 },
+  serpente_ancia: { timer: 1, swing: 1, spring: 1, vel: 1 },
+};
+function fishBehavior(fish) {
+  if (fish && fish.rarity === 'Lixo') {
+    return { timer: 1.8, swing: 0.45, spring: 0.55, vel: 0.5 };
+  }
+  const shape = (CAT.fishExtra[fish && fish.id] || [])[4] || 'dart';
+  return FISH_BEHAVIOR[shape] || FISH_BEHAVIOR.dart;
+}
+// Peso canônico ÚNICO (v18.4): um só número finito, 2 casas, usado em
+// ticket, peixe mintado, bestiário, stats, broadcast e venda. Relíquia
+// Encantada pesa 21 kg sempre (mutação/encantamento não mudam).
+const RELIC_FIXED_KG = 21, RELIC_FIXED_VALUE = 50000;
+function canonicalWeight(fish, mutation, enchWeightMult, abyssalWeightMult, ratio) {
+  if (fish.id === 'relic_encantada') return RELIC_FIXED_KG;
+  const r = Number.isFinite(ratio) ? clamp(ratio, 0, 1) : 0;
+  const base = fish.minKg + (fish.maxKg - fish.minKg) * Math.pow(r, 1.35);
+  const mult = ((mutation && mutation.weightMult) || 1) *
+    (Number.isFinite(enchWeightMult) && enchWeightMult > 0 ? enchWeightMult : 1) *
+    (Number.isFinite(abyssalWeightMult) && abyssalWeightMult > 0 ? abyssalWeightMult : 1);
+  const w = Number((base * mult).toFixed(2));
+  return Number.isFinite(w) && w > 0 ? w : Number(fish.minKg.toFixed(2));
+}
+function canonicalFishValue(fish, mutation, weight, coinMult, specialValueMult) {
+  if (fish.id === 'relic_encantada') {
+    return Math.round(RELIC_FIXED_VALUE * ((mutation && mutation.mult) || 1));
+  }
+  const sizeBonus = 0.8 + (weight / Math.max(1, fish.maxKg)) * 0.7;
+  const v = Math.max(4, Math.round(fish.baseValue * ((mutation && mutation.mult) || 1) *
+    sizeBonus * (specialValueMult || 1) * (coinMult || 1)));
+  return Number.isFinite(v) ? v : 4;
+}
+// Métricas operacionais (sem segredos): contadores por desfecho/motivo.
+const metrics = { startedAt: Date.now(), samplesAccepted: 0,
+  samplesRejected: {}, duplicateSamples: 0, seqGaps: 0, ticketsCreated: 0,
+  ticketsTerminal: {}, econOps: 0, econRejected: {}, protocolRejected: 0,
+  boatWearTicks: 0, boatBroken: 0, boatRepaired: 0, hullSyncSent: 0,
+  ticketsRestored: 0, ticketsExpiredOnRestore: 0 };
+function metricInc(bucket, key) {
+  if (key === undefined) { metrics[bucket] = (metrics[bucket] || 0) + 1; return; }
+  metrics[bucket][key] = (metrics[bucket][key] || 0) + 1;
 }
 
 // ------------------------------------------------------- estado v18
@@ -2897,6 +3192,7 @@ function defaultProfile() {
     auroraTotems: 0, treasureMaps: [], vertigoMapOwned: false,
     ownedRods: ['improvisada'], equippedRod: 'improvisada', rodEnchants: {},
     rodDurability: {}, ownedBoats: ['jangada'], equippedBoat: 'jangada',
+    boatHulls: {}, // v18.4 casco autoritativo por barco (ausente = 100)
     diveGear: { mask: 1, tank: 1, fins: 1 }, vertigoLanterns: [],
     equippedLantern: '', equippedSuit: '', coldSuitOwned: false,
     craftedUpgrades: { thermalSuit: false, omniSuit: false, abyssLantern: false, boatRadar: false },
@@ -2970,11 +3266,8 @@ function sanitizeFish(raw, seenUids) {
   let weight = Number(raw.weight !== undefined ? raw.weight : raw.kg);
   if (!Number.isFinite(weight) || weight <= 0) weight = sp.minKg;
   weight = Math.round(clamp(weight, 0.01, sp.maxKg * 3) * 100) / 100;
-  if (sp.id === 'relic_encantada') weight = 21;
-  const sizeBonus = 0.8 + (weight / Math.max(1, sp.maxKg)) * 0.7;
-  const fairValue = sp.id === 'relic_encantada'
-    ? Math.round(50000 * mut.mult)
-    : Math.max(4, Math.round(sp.baseValue * mut.mult * sizeBonus));
+  if (sp.id === 'relic_encantada') weight = RELIC_FIXED_KG;
+  const fairValue = canonicalFishValue(sp, mut, weight, 1, 1);
   let value = Math.floor(Number(raw.value));
   if (!Number.isFinite(value) || value < 0) value = fairValue;
   value = Math.min(value, Math.round(fairValue * 1.6) + 10); // teto anti-inflação
@@ -3410,6 +3703,19 @@ function sanitizeProfile(raw, opts) {
   }
   p.ownedBoats = [...ownedBoats];
   p.equippedBoat = ownedBoats.has(raw.equippedBoat) ? raw.equippedBoat : 'jangada';
+  // casco autoritativo: só barcos possuídos, finito, clamp [0,100], 2 casas;
+  // ausente = 100 (não materializa); valor inválido vira 100 (nunca NaN).
+  p.boatHulls = {};
+  if (raw.boatHulls && typeof raw.boatHulls === 'object' &&
+      !Array.isArray(raw.boatHulls)) {
+    for (const boatId of p.ownedBoats) {
+      const v = raw.boatHulls[boatId];
+      if (v === undefined) continue;
+      const n = Number(v);
+      p.boatHulls[boatId] = Number.isFinite(n)
+        ? Math.round(clamp(n, 0, 100) * 100) / 100 : 100;
+    }
+  }
   // --- mergulho / lamparinas / trajes
   const dg = (raw.diveGear && typeof raw.diveGear === 'object') ? raw.diveGear : {};
   const gearCap = restore ? 9 : (L >= 60 ? 9 : L >= 45 ? 7 : L >= 30 ? 5 : L >= 15 ? 3 : L >= 5 ? 2 : 1);
@@ -3985,7 +4291,7 @@ function handleAuthRecover(conn, msg) {
 // aparelho/token = identidade nova (o save local fica intacto e re-sincroniza
 // saneado via profile-auto-sync); quem só sabe o pid não entra na conta.
 function helloAccountAuth(conn, msg) {
-  conn.protocol = Number(msg.protocol) === 18 ? 18 : 0;
+  conn.protocol = Number(msg.protocol) === PROTOCOL ? PROTOCOL : 0;
   conn.slotId = validSlotId(msg.slotId) ? msg.slotId : 'slot1';
   const hasAcc = msg.accountId !== undefined && msg.accountId !== null && msg.accountId !== '';
   const hasSecret = msg.secret !== undefined && msg.secret !== null && msg.secret !== '';
@@ -4633,6 +4939,18 @@ function dailySiteId(dateStr) {
 class EconError extends Error {
   constructor(code, message) { super(message); this.code = code; }
 }
+// Casco autoritativo (v18.4): ausente = 100; sempre finito em [0,100].
+function boatHullOf(profile, boatId) {
+  const v = profile && profile.boatHulls ? profile.boatHulls[boatId] : undefined;
+  const n = Number(v);
+  return v !== undefined && Number.isFinite(n)
+    ? Math.round(clamp(n, 0, 100) * 100) / 100 : 100;
+}
+function boatRepairCost(boatId, points) {
+  const price = CAT.boats[boatId];
+  if (price === undefined || !Number.isFinite(points) || points <= 0) return null;
+  return Math.ceil(points * (8 + price / 25000));
+}
 function econApply(conn, profile, kind, payload) {
   const acc = getAccount(conn);
   const holds = tradeHoldsFor(acc.id, conn.slotId);
@@ -4754,6 +5072,7 @@ function econApply(conn, profile, kind, payload) {
       const pool = Object.keys(CAT.enchants).filter(id => id !== current);
       const chosen = pool[Math.floor(Math.random() * pool.length)];
       profile.rodEnchants[rodId] = chosen;
+      profile.momentumStacks = 0; // trocar encantamento zera Momentum (cliente)
       return { delta: {}, result: { rodId, enchantId: chosen } };
     }
     case 'repair': {
@@ -4832,19 +5151,38 @@ function econApply(conn, profile, kind, payload) {
       return { delta: {}, result: { aurora: 1, auroraTotems: profile.auroraTotems } };
     }
     case 'repair-boat': {
-      // v18.2: reparo do casco — servidor debita pelo MESMO preço do
-      // cliente (8 + preçoDoBarco/25000 por ponto); o casco em si é
-      // estado local do aparelho (campo aditivo boatHulls).
+      // v18.4: casco é estado AUTORITATIVO do perfil. Validação completa:
+      // posse, casco real do servidor, preço do servidor (8 + preço/25000
+      // por ponto, igual ao cliente), saldo, sem over-repair (points é
+      // teto pedido; aplica só o que falta) e idempotência por opId (econ).
       const boatId = typeof payload.boatId === 'string' ? payload.boatId : profile.equippedBoat;
       const price = CAT.boats[boatId];
       if (price === undefined || !profile.ownedBoats.includes(boatId)) {
         throw new EconError('item-not-found', 'Barco não possuído.');
       }
-      const points = Math.max(0, Math.min(100, Number(payload.points) || 0));
-      if (points <= 0) throw new EconError('invalid-payload', 'repair-boat precisa de points > 0.');
+      const wanted = Number(payload.points);
+      if (!Number.isFinite(wanted) || wanted <= 0) {
+        throw new EconError('invalid-payload',
+          'repair-boat precisa de points finito > 0.');
+      }
+      if (!profile.boatHulls || typeof profile.boatHulls !== 'object') {
+        profile.boatHulls = {};
+      }
+      const hullBefore = boatHullOf(profile, boatId);
+      const missing = Math.round((100 - hullBefore) * 100) / 100;
+      if (missing <= 0) {
+        throw new EconError('hull-full',
+          'Casco já está inteiro (100%); nenhum débito.');
+      }
+      const points = Math.round(Math.min(wanted, missing) * 100) / 100;
       const cost = Math.ceil(points * (8 + price / 25000));
-      const d = debit(cost);
-      return { delta: { coins: d }, result: { boatId, points, price: cost } };
+      const d = debit(cost); // saldo conferido antes de mexer no casco
+      const hullAfter = Math.round(clamp(hullBefore + points, 0, 100) * 100) / 100;
+      profile.boatHulls[boatId] = hullAfter;
+      metricInc('boatRepaired');
+      return { delta: { coins: d }, result: { boatId, points,
+        requestedPoints: wanted, price: cost, hullBefore, hullAfter,
+        broken: hullAfter <= 0 } };
     }
     case 'death-penalty': {
       const t = now();
@@ -5415,18 +5753,34 @@ function handleEcon(conn, msg) {
   }
   const payload = (msg.payload && typeof msg.payload === 'object' && !Array.isArray(msg.payload))
     ? msg.payload : {};
+  // revisão otimista opcional: cliente com rev velha não sobrescreve
+  if (msg.expectedRev !== undefined &&
+      Number(msg.expectedRev) !== profile.rev) {
+    metricInc('econRejected', 'rev-conflict');
+    return fail('rev-conflict',
+      'Perfil mudou (rev ' + profile.rev + '); sincronize e tente de novo.');
+  }
   try {
-    const { delta, result } = econApply(conn, profile, kind, payload);
-    profile.rev++;
+    // Transação atômica (v18.4): aplica num clone; erro no meio NÃO deixa
+    // mutação parcial (débito sem item, item sem débito). Sucesso troca o
+    // perfil inteiro e sobe rev exatamente 1x. Handler síncrono = sem
+    // interleave de outra operação da mesma conta no meio.
+    const working = JSON.parse(JSON.stringify(profile));
+    const { delta, result } = econApply(conn, working, kind, payload);
+    working.rev = profile.rev + 1;
+    acc.slots[conn.slotId] = working;
+    metricInc('econOps');
     ledgerAppend(acc.id, conn.slotId, opId, 'econ:' + kind, delta || {},
       { result: result && result.price !== undefined ? { price: result.price } : {} });
-    const response = { t: 'econ-result', opId, ok: true, kind, rev: profile.rev,
-      profile: profileView(profile), result };
+    const response = { t: 'econ-result', opId, ok: true, kind,
+      rev: working.rev, profile: profileView(working), result,
+      serverNow: now() };
     opStore(acc.id, opId, response);
     saveStateNow('econ');
     conn.send(response);
   } catch (e) {
     if (e instanceof EconError) {
+      metricInc('econRejected', e.code);
       if (['insufficient-coins', 'item-not-found', 'wrong-place'].includes(e.code)) {
         audit('info', 'econ-rejected', acc.id, conn.player.pid, kind + ':' + e.code);
       }
@@ -5493,18 +5847,15 @@ function rollCatch(conn, profile, opts) {
   }
   pool = pool.filter(f => f.id !== 'relic_encantada' && f.id !== 'serpente_ancia');
   const night = isNightTod(room.tod);
-  const passive = rodPassive(opts.rodId,
-    { night, region: regionId, weather: room.weather, vertigo, aurora: room.aurora });
-  const luckPotion = profile.activePotions.luck &&
-    profile.activePotions.luck.until > t ? profile.activePotions.luck.bonus : 0;
-  let eLuck = ench ? ench.luckPct : 0;
-  if (ench && ench.special === 'breezed' && room.weather === 'Ventania') eLuck *= 2;
-  if (ench && ench.special === 'storming' &&
-      (room.weather === 'Chuvoso' || room.weather === 'Tempestade')) eLuck *= 1.5;
-  const huntMult = profile.huntUntil > t ? 1.5 : 1;
-  const uniLuck = (rod.luck + profile.level * 1.5) * passive.luckMult *
-    (1 + eLuck) * (1 + luckPotion) * huntMult;
-  const prefLuck = bait.luck || 0;
+  // v18.4: atributos finais da MESMA fórmula do solo (effectiveStats):
+  // sorte universal/preferida (com baitEff do Scrapper), passiva completa,
+  // Momentum, vara gasta, Hunt e poções — sem tabela paralela.
+  const stats = effectiveStats(profile, opts.rodId, opts.baitId,
+    opts.enchantId, { night, region: regionId, weather: room.weather,
+      vertigo, aurora: room.aurora, nowMs: t });
+  const passive = stats.passive;
+  const uniLuck = stats.luckUniversal;
+  const prefLuck = stats.luckPreferred;
   const period = timePeriodOf(room.tod);
   const season = seasonNow();
   // evento oceânico: boia dentro do raio do evento ativo da sala
@@ -5586,8 +5937,7 @@ function rollCatch(conn, profile, opts) {
     chosenMut = mutById('atlante');
   }
   if (!chosenMut) {
-    const mutChance = (bait.mut || 0) / 100 + passive.mutationAdd;
-    const relMult = (1 + (ench ? ench.mutRel : 0)) * (1 + Math.max(0, mutChance)) *
+    const relMult = (1 + stats.mutRel) * (1 + Math.max(0, stats.mutChance)) *
       (1 + (oceanEv ? oceanEv.fx.mutationRelBonus || 0 : 0));
     const entries = CAT.mutations.filter(m => m.chance > 0).map(m => {
       let p = Math.min(1, m.chance * relMult);
@@ -5600,16 +5950,15 @@ function rollCatch(conn, profile, opts) {
     chosenMut = mutById('none');
     for (const e of entries) { mr -= e.p * scale; if (mr <= 0) { chosenMut = e.m; break; } }
   }
-  const weightRatio = Math.pow(Math.random(), 1.35);
-  const baseWeight = chosen.minKg + (chosen.maxKg - chosen.minKg) * weightRatio;
-  let weightKg = Number((baseWeight * (chosenMut.weightMult || 1) *
-    (ench ? ench.weightMult : 1) * abyssalWeightMult).toFixed(2));
-  if (chosen.id === 'relic_encantada') weightKg = 21;
-  const maxKg = rod.maxKg * passive.maxKgMult + (ench ? ench.maxKgAdd : 0);
+  // peso canônico único; fronteira exata: peso == maxKg NÃO arrebenta
+  // (cliente: weightKg > stats.maxKg), Relíquia nunca arrebenta.
+  const weightKg = canonicalWeight(chosen, chosenMut, stats.weightMult,
+    abyssalWeightMult, Math.random());
+  const maxKg = stats.maxKg;
   const lineBreak = chosen.id !== 'relic_encantada' && weightKg > maxKg;
   return { fish: chosen, mutation: chosenMut, weightKg, maxKg, lineBreak,
     regionId: chosen.region, wormholeRegion, oceanEv, inGhostPool,
-    passive, hpSacrifice, uniLuck: Math.round(uniLuck) };
+    passive, stats, hpSacrifice, uniLuck: Math.round(uniLuck) };
 }
 // ------------------------------------------------------- v18.1 sessão de pesca
 // O servidor sorteia o peixe E o roteiro do minigame (schedule de alvos do
@@ -5630,49 +5979,162 @@ function mulberry32(seed) {
     return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
   };
 }
-function makeCatchSession(ticketId, roll, rodId, startedAt, ticketExpiresAt) {
-  const rank = RARITY_RANK[roll.fish.rarity] || 0;
-  const tier = (CAT.rods[rodId] && CAT.rods[rodId].tier) || 1;
-  const mult = CFG.catchSessionRateMult;
-  const barWidth = Math.round(clamp(0.36 - rank * 0.02 + (tier - 1) * 0.025,
-    0.13, 0.44) * 1000) / 1000;
-  // v18.3.1: taxas IGUAIS às do solo (antes 0,43–0,62/s = 3–10x o solo,
-  // o minigame online disparava a 99% em ~2s). Solo: progSpeed base
-  // 0,165 x 0,82 x fator de raridade; decay 0,09 + diff x 0,03.
+function makeCatchSession(ticketId, roll, rodId, startedAt, ticketExpiresAt, ctx) {
+  // v18.4 MODELO MATEMÁTICO ÚNICO: todos os números abaixo são as fórmulas
+  // do minigame solo do cliente, sem aproximação por tier:
+  //  barWidth   = stats.control (ctrl da vara + ctrlAdd, x controlMult, teto .92)
+  //  progRate   = stats.progSpeed x flashMult x 0,82 x rarityTimeFactor
+  //               (Maré Faminta: x1,6 no centro, aplicado no replay)
+  //  decayRate  = 0,09 + rar.diff x 0,03
+  //  motion     = rar.motion x resFactor; resFactor =
+  //               max(0,45, 1/(1+resiliência/420)) x fishMotionMult
+  //  springK    = (2,2 + motion x 1,6) x behavior.spring; damping 3,8
+  //  maxVel     = (0,22 + motion x 0,16) x behavior.vel
+  //  movimento  = timer ((0,9+rng*1,1)/(0,45+motion*0,55)) x behavior.timer
+  //               swing min(0,5,(0,08+motion*0,09) x behavior.swing) ao redor
+  //               da posição simulada do peixe, alvo clamp [0,07;0,93]
+  // Efeitos por movimento (graça inicial 1,2s igual ao cliente): corte do
+  // Tridente 25% (+6%, atordoa 0,35s), Chronos congela 3s, Chaotic +4%,
+  // Relâmpago Preso atordoa 0,4s na virada (chuva/tempestade, recarga 2,5s).
+  // Serpente Anciã: fases espreita/bote/espiral do cliente com física por fase.
+  const c = ctx || {};
+  const stats = roll.stats || effectiveStats(
+    { level: 1, rodDurability: {}, momentumStacks: 0, huntUntil: 0,
+      activePotions: { luck: null, xp: null, lure: null },
+      companions: { active: '' } },
+    rodId, '', c.enchantId || '',
+    { night: false, region: roll.regionId || null, weather: c.weather || '',
+      vertigo: false, aurora: false, nowMs: startedAt });
   const DIFF = [0.55, 0.85, 1.15, 1.48, 1.82, 2.20, 2.65, 3.10, 3.55, 3.95, 4.35];
+  const MOTION = [0.35, 0.55, 0.8, 1.05, 1.35, 1.7, 4.0, 5.2, 6.6, 8.4, 10.0];
+  const rank = RARITY_RANK[roll.fish.rarity] || 0;
   const diff = DIFF[Math.min(rank, DIFF.length - 1)];
-  const rarityFactor = Math.max(0.18, 1 / (1 + Math.max(0, diff - 0.85) * 0.75));
-  const progRate = Math.round(clamp(0.165 * 0.82 * rarityFactor *
-    (1 + (tier - 1) * 0.06), 0.03, 0.22) * mult * 1000) / 1000;
-  const decayRate = Math.round(clamp(0.09 + diff * 0.03, 0.09, 0.24) *
-    Math.min(mult, 4) * 1000) / 1000;
+  const mult = CFG.catchSessionRateMult; // SOMENTE testes (env), nunca produção
+  const barWidth = Math.round(stats.control * 10000) / 10000;
+  const rarityTimeFactor = Math.max(0.18, 1 / (1 + Math.max(0, diff - 0.85) * 0.75));
+  const enchSpecial = stats.ench && stats.ench.special;
+  // Flashline: rolado na fisgada (25% x2, senão x1,15), revelado na sessão
+  const flashMult = enchSpecial === 'flashline'
+    ? (Math.random() < 0.25 ? 2 : 1.15) : 1;
+  const centerBurst = rodId === 'mare_faminta' ? 1.6 : 1;
+  const progRate = Math.round(stats.progSpeed * flashMult * 0.82 *
+    rarityTimeFactor * mult * 100000) / 100000;
+  const decayRate = Math.round((0.09 + diff * 0.03) * Math.min(mult, 4) * 100000) / 100000;
   const initialProgress = 0.2;
   const maxDurationMs = rank >= 8 ? 60000 : 45000;
-  const minDurationMs = Math.ceil((1 - initialProgress) / progRate * 1000 * 0.85);
-  // v18.3.1: física igual à do solo (antes mola 14–59 e vel. até 2,0: o
-  // peixe do replay voava, divergia da tela e a captura nunca confirmava).
-  const MOTION = [0.35, 0.55, 0.8, 1.05, 1.35, 1.7, 4.0, 5.2, 6.6, 8.4, 10.0];
-  const motion = MOTION[Math.min(rank, MOTION.length - 1)];
-  const springK = Math.round((2.2 + motion * 1.6) * 100) / 100;
-  const damping = 3.8;
-  const maxVel = Math.round((0.22 + motion * 0.16) * 100) / 100;
+  const beh = fishBehavior(roll.fish);
+  const shape = (CAT.fishExtra[roll.fish.id] || [])[4] || 'dart';
+  const resFactor = Math.max(0.45, 1 / (1 + stats.resilience / 420)) *
+    (stats.fishMotionMult || 1);
+  const motion = MOTION[Math.min(rank, MOTION.length - 1)] * resFactor;
+  const serpente = roll.fish.id === 'serpente_ancia';
+  let springK = Math.round((2.2 + motion * 1.6) * beh.spring * 10000) / 10000;
+  let damping = 3.8;
+  let maxVel = Math.round((0.22 + motion * 0.16) * beh.vel * 10000) / 10000;
   const seed = crypto.randomBytes(4).readUInt32LE(0);
   const rng = mulberry32(seed);
   const schedule = [{ atMs: 0, target: 0.5 }];
-  let at = 0, target = 0.5;
-  const baseInterval = clamp(1450 / (0.45 + motion * 0.55), 450, 2000);
-  const swing = Math.min(0.5, 0.08 + motion * 0.09);
-  while (at < maxDurationMs) {
-    at += Math.round(baseInterval * (0.7 + rng() * 0.6));
-    target = clamp(target + (rng() * 2 - 1) * swing, 0.07, 0.93);
-    const entry = { atMs: at, target: Math.round(target * 1000) / 1000 };
-    // Corte do Tridente de Atlântida: 25% por movimento do peixe, nunca no
-    // início; +6% de progresso e atordoa 0,35s (regra do cliente).
-    if (rodId === 'atlantida_rod' && at > 800 && rng() < 0.25) entry.cut = true;
-    schedule.push(entry);
+  let bonusTotal = 0;
+  const rollMovementEffects = (entry, atMs, prevTarget) => {
+    if (atMs <= 1200) return; // slashGrace do cliente: nada no início
+    if (rodId === 'atlantida_rod' && rng() < 0.25) {
+      entry.cut = true; bonusTotal += 0.06;
+    }
+    if (enchSpecial === 'chronos' && rng() < Math.min(0.95, 0.50 * beh.timer)) {
+      entry.freezeMs = 3000;
+    }
+    if (enchSpecial === 'chaotic' && rng() < Math.min(0.9, 0.30 * beh.timer)) {
+      entry.chaos = true; bonusTotal += 0.04;
+    }
+    if (rodId === 'relampago_preso' &&
+        (c.weather === 'Tempestade' || c.weather === 'Chuvoso')) {
+      const dir = Math.sign(entry.target - prevTarget);
+      if (dir && entry._prevDir && dir !== entry._prevDir &&
+          atMs - (entry._boltAt || -99999) >= 2500) {
+        entry.stunMs = 400; entry._boltAt = atMs;
+      }
+      if (dir) entry._prevDir = dir;
+    }
+  };
+  if (serpente) {
+    // Fases do cliente: espreita (spring 3,2/damp 3,4/vel 0,34), bote
+    // (16/2,0/1,05, alvo no extremo, 35% de finta), espiral (9/1,6/0,8,
+    // alvo senoidal amostrado a cada 150ms na agenda determinística).
+    springK = 3.2; damping = 3.4; maxVel = 0.34;
+    let at = 0, phase = 'espreita', fishPos = 0.5;
+    let next = Math.round((0.9 + Math.random() * 0.7) * 1000);
+    const fx = { _prevDir: 0, _boltAt: -99999 };
+    while (at < maxDurationMs) {
+      at += next;
+      if (at >= maxDurationMs) break;
+      const entry = { atMs: at, target: 0.5, phase: null,
+        _prevDir: fx._prevDir, _boltAt: fx._boltAt };
+      if (phase === 'espreita') {
+        phase = 'bote';
+        const dir = (fishPos < 0.5 ? 1 : -1) * (rng() < 0.35 ? -1 : 1);
+        entry.target = Math.round((dir > 0 ? 0.90 + rng() * 0.06
+          : 0.04 + rng() * 0.06) * 1000) / 1000;
+        entry.springK = 16; entry.damping = 2.0; entry.maxVel = 1.05;
+        next = Math.round((0.55 + rng() * 0.35) * 1000);
+      } else if (phase === 'bote') {
+        phase = 'espiral';
+        entry.springK = 9; entry.damping = 1.6; entry.maxVel = 0.8;
+        const dur = Math.round((1.1 + rng() * 0.8) * 1000);
+        // alvo senoidal do cliente amostrado na agenda (determinístico)
+        for (let ms = at; ms < at + dur && ms < maxDurationMs; ms += 150) {
+          const tSec = ms / 1000;
+          const center = 0.5 + Math.sin(tSec * 0.9) * 0.28;
+          const tgt = clamp(center + Math.sin(tSec * 6.2) * 0.34, 0.05, 0.95);
+          if (ms === at) { entry.target = Math.round(tgt * 1000) / 1000; }
+          else schedule.push({ atMs: ms, target: Math.round(tgt * 1000) / 1000,
+            springK: 9, damping: 1.6, maxVel: 0.8, phase: 'espiral' });
+        }
+        next = dur;
+      } else {
+        phase = 'espreita';
+        entry.target = Math.round(clamp(fishPos + (rng() * 2 - 1) * 0.22,
+          0.15, 0.85) * 1000) / 1000;
+        entry.springK = 3.2; entry.damping = 3.4; entry.maxVel = 0.34;
+        next = Math.round((0.8 + rng() * 0.9) * 1000);
+      }
+      entry.phase = phase;
+      fishPos = entry.target;
+      rollMovementEffects(entry, at, schedule[schedule.length - 1].target);
+      fx._prevDir = entry._prevDir; fx._boltAt = entry._boltAt;
+      delete entry._prevDir; delete entry._boltAt;
+      schedule.push(entry);
+      schedule.sort((a, b) => a.atMs - b.atMs);
+    }
+  } else {
+    let at = Math.round(450); // fishTimer inicial do cliente: 0,45s
+    let target = 0.5, fishPos = 0.5, fishVel = 0, lastAt = 0;
+    const fx = { _prevDir: 0, _boltAt: -99999 };
+    while (at < maxDurationMs) {
+      // simula o peixe até este movimento p/ centrar o alvo na posição
+      // real (cliente: fishTarget ao redor de fishPos), passo fixo 10ms
+      for (let ms = lastAt; ms < at; ms += 10) {
+        const acc = springK * (target - fishPos) - damping * fishVel;
+        fishVel = clamp(fishVel + acc * 0.01, -maxVel, maxVel);
+        fishPos = clamp(fishPos + fishVel * 0.01, 0.04, 0.96);
+      }
+      lastAt = at;
+      const swing = Math.min(0.5, (0.08 + motion * 0.09) * beh.swing);
+      const prevTarget = target;
+      target = clamp(fishPos + (rng() * 2 - 1) * swing, 0.07, 0.93);
+      const entry = { atMs: at, target: Math.round(target * 1000) / 1000,
+        _prevDir: fx._prevDir, _boltAt: fx._boltAt };
+      rollMovementEffects(entry, at, prevTarget);
+      fx._prevDir = entry._prevDir; fx._boltAt = entry._boltAt;
+      delete entry._prevDir; delete entry._boltAt;
+      schedule.push(entry);
+      at += Math.round(((0.9 + rng() * 1.1) / (0.45 + motion * 0.55)) *
+        beh.timer * 1000);
+    }
   }
-  // v18.1.1 desafio dinâmico: checkpoints com nonce gerado aqui e revelado
-  // só perto da hora (janela); o cliente ecoa challengeId nas amostras.
+  const rateMax = progRate * centerBurst;
+  const minDurationMs = Math.ceil(Math.max(0,
+    (1 - initialProgress) - Math.min(0.5, bonusTotal)) / rateMax * 1000 * 0.85);
+  // desafio dinâmico: checkpoints com nonce revelado só perto da hora
   const checkpoints = [];
   for (let atMs = 0; atMs <= maxDurationMs;
        atMs += CFG.catchChallengeEveryMs) {
@@ -5683,59 +6145,129 @@ function makeCatchSession(ticketId, roll, rodId, startedAt, ticketExpiresAt) {
     sessionId: ticketId, seed, startedAt, minDurationMs, maxDurationMs,
     expiresAt: Math.min(ticketExpiresAt, startedAt + maxDurationMs + 15000),
     barWidth, progRate, decayRate, schedule, checkpoints,
-    serpente: roll.fish.id === 'serpente_ancia',
-    // extras p/ o cliente renderizar a MESMA física do replay:
-    springK, damping, maxVel, initialFishPos: 0.5, initialProgress,
-    rarity: roll.fish.rarity,
+    serpente, springK, damping, maxVel, initialFishPos: 0.5, initialProgress,
+    rarity: roll.fish.rarity, shape, motion: Math.round(motion * 10000) / 10000,
+    resFactor: Math.round(resFactor * 10000) / 10000,
+    resilience: Math.round(stats.resilience * 100) / 100,
+    flashMult, centerBurst,
+    progSpeed: Math.round(stats.progSpeed * 100000) / 100000,
+    control: barWidth,
   };
 }
 
-// ------------------------------------------------- v18.1.1 ticket states
-// Estados: created -> streaming -> (incomplete <-> streaming) ->
-// claim_pending -> completed | cancelled | expired. Terminal mantém o
-// ticket por OO_TICKET_KEEP_SEC p/ catch-status/cancel idempotentes e
-// depois é apagado pelo sweeper (sem ticket fantasma travando a conta).
-const TICKET_ACTIVE_STATES = new Set(['created', 'streaming',
-  'incomplete', 'claim_pending']);
+// ------------------------------------------------- v18.4 máquina de estados
+// Estados explícitos e transições PERMITIDAS (qualquer outra é recusada e
+// auditada, nunca aplicada): created -> session_started -> active ->
+// claim_pending -> caught|escaped|line_break|incomplete|rejected;
+// incomplete -> active (retomada) ; qualquer ativo -> cancel_pending ->
+// cancelled; qualquer ativo -> expired. Terminais não saem do lugar:
+// claim/cancel/status repetidos devolvem o MESMO desfecho (idempotente,
+// sem retroagir nem re-decidir).
+const TICKET_STATES = ['created', 'session_started', 'active',
+  'claim_pending', 'incomplete', 'cancel_pending', 'caught', 'escaped',
+  'line_break', 'cancelled', 'expired', 'rejected'];
+const TICKET_TERMINAL_STATES = new Set(['caught', 'escaped', 'line_break',
+  'cancelled', 'expired', 'rejected']);
+const TICKET_ACTIVE_STATES = new Set(['created', 'session_started',
+  'active', 'claim_pending', 'incomplete', 'cancel_pending']);
+const TICKET_TRANSITIONS = {
+  created: ['session_started', 'active', 'claim_pending', 'cancel_pending',
+    'expired', 'rejected'],
+  session_started: ['active', 'claim_pending', 'cancel_pending', 'expired',
+    'rejected', 'incomplete'],
+  active: ['claim_pending', 'cancel_pending', 'incomplete', 'expired',
+    'rejected'],
+  claim_pending: ['caught', 'escaped', 'line_break', 'incomplete',
+    'rejected', 'expired'],
+  incomplete: ['active', 'session_started', 'claim_pending', 'cancel_pending',
+    'expired', 'rejected'],
+  cancel_pending: ['cancelled', 'expired', 'rejected'],
+  caught: [], escaped: [], line_break: [], cancelled: [], expired: [],
+  rejected: [],
+};
+// nome legado (v18.3) só p/ leitura de snapshot antigo/cliente em transição
+const TICKET_LEGACY_STATE = { streaming: 'active', completed: null };
+function normalizeTicketState(state, outcome) {
+  if (TICKET_STATES.includes(state)) return state;
+  if (state === 'streaming') return 'active';
+  if (state === 'completed') {
+    return outcome === 'escaped' ? 'escaped'
+      : outcome === 'line-break' ? 'line_break' : 'caught';
+  }
+  return 'rejected';
+}
 function ticketLastSample(ticket) {
   const samples = ticket.samples || [];
   return samples[samples.length - 1] || null;
 }
+// Resume coerente e determinístico (v18.4): TODA resposta de pesca carrega
+// lastSeq/nextSeq/sessionTimeMs/ticketState/reason/recoverable p/ o cliente
+// retomar sem adivinhar — sem mudança retroativa do que já foi aceito.
 function ticketResume(ticket) {
   const last = ticketLastSample(ticket);
+  const serverElapsedMs = ticket.session
+    ? Math.max(0, now() - ticket.session.startedAt) : null;
+  const terminal = TICKET_TERMINAL_STATES.has(ticket.state);
   return {
-    nextSeq: last ? last.seq + 1 : 0,
+    ticketId: ticket.ticketId,
+    state: ticket.state, ticketState: ticket.state,
+    outcome: ticket.outcome || null,
     lastSeq: last ? last.seq : null,
+    nextSeq: last ? last.seq + 1 : 0,
     samples: (ticket.samples || []).length,
     lastElapsedMs: last ? last.elapsedMs : null,
+    sessionTimeMs: serverElapsedMs,
+    serverElapsedMs,
+    serverNow: now(),
     expiresAt: ticket.expiresAt,
     sessionExpiresAt: ticket.session ? ticket.session.expiresAt : null,
-    serverElapsedMs: ticket.session
-      ? Math.max(0, now() - ticket.session.startedAt) : null,
-    canCancel: TICKET_ACTIVE_STATES.has(ticket.state),
+    canCancel: TICKET_ACTIVE_STATES.has(ticket.state) &&
+      ticket.state !== 'claim_pending',
+    recoverable: !terminal,
+    reason: ticket.stateReason || null,
+    eventId: ticket.eventId || null,
   };
 }
 function setTicketState(ticket, state, reason) {
-  if (ticket.state === state) return;
+  if (ticket.state === state) { if (reason) ticket.stateReason = reason; return true; }
   const from = ticket.state;
+  const allowed = TICKET_TRANSITIONS[from] || [];
+  if (from && !allowed.includes(state)) {
+    audit('high', 'catch-ticket-illegal-transition', ticket.accountId,
+      ticket.pid, `${ticket.ticketId} ${from}->${state} recusada`);
+    return false;
+  }
   ticket.state = state;
+  ticket.stateReason = reason || null;
   ticket.stateChangedAt = now();
-  if (!TICKET_ACTIVE_STATES.has(state)) {
+  ticket.stateHistory = ticket.stateHistory || [];
+  ticket.stateHistory.push({ from: from || null, to: state,
+    at: ticket.stateChangedAt, reason: reason || null });
+  if (ticket.stateHistory.length > 32) {
+    ticket.stateHistory.splice(0, ticket.stateHistory.length - 32);
+  }
+  if (TICKET_TERMINAL_STATES.has(state)) {
     ticket.used = true;
     ticket.terminalAt = now();
+    metricInc('ticketsTerminal', state);
     if (activeTicketByAccount.get(ticket.accountId) === ticket.ticketId) {
       activeTicketByAccount.delete(ticket.accountId);
     }
   }
   audit('info', 'catch-ticket-state', ticket.accountId, ticket.pid,
     `${ticket.ticketId} ${from || '-'}->${state}${reason ? ' ' + reason : ''}`);
+  return true;
 }
 function expireTicketIfDue(ticket, t) {
   if (!ticket || !TICKET_ACTIVE_STATES.has(ticket.state)) return false;
+  if (ticket.state === 'claim_pending' || ticket.state === 'cancel_pending') {
+    return false; // finalização síncrona em curso decide o desfecho
+  }
   const sessionExpired = ticket.session && t > ticket.session.expiresAt;
   if (t > ticket.expiresAt || sessionExpired) {
     ticket.outcome = 'expired';
-    setTicketState(ticket, 'expired', sessionExpired ? 'session' : 'ttl');
+    setTicketState(ticket, 'expired', sessionExpired ? 'session-expired' : 'ticket-ttl');
+    saveStateNow('catch-expired');
     return true;
   }
   return false;
@@ -5783,16 +6315,25 @@ function publicCatchSession(ticket, elapsedMs) {
     damping: session.damping, maxVel: session.maxVel,
     initialFishPos: session.initialFishPos,
     initialProgress: session.initialProgress, rarity: session.rarity,
+    shape: session.shape, motion: session.motion,
+    resFactor: session.resFactor, resilience: session.resilience,
+    flashMult: session.flashMult, centerBurst: session.centerBurst,
+    progSpeed: session.progSpeed, control: session.control,
+    serverNow: now(),
   };
 }
 function ticketView(ticket, includeSession) {
   const elapsed = ticket.session
     ? Math.max(0, now() - ticket.session.startedAt) : 0;
+  const resume = ticketResume(ticket);
   const view = { ticketId: ticket.ticketId, state: ticket.state,
-    outcome: ticket.outcome || null, rarity: ticket.rarity,
-    lineBreak: ticket.lineBreak === true,
+    ticketState: ticket.state, outcome: ticket.outcome || null,
+    rarity: ticket.rarity, lineBreak: ticket.lineBreak === true,
     createdAt: ticket.createdAt, expiresAt: ticket.expiresAt,
-    resume: ticketResume(ticket) };
+    lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+    sessionTimeMs: resume.sessionTimeMs, reason: resume.reason,
+    recoverable: resume.recoverable, eventId: ticket.eventId || null,
+    resume };
   if (includeSession && ticket.session &&
       TICKET_ACTIVE_STATES.has(ticket.state)) {
     view.session = publicCatchSession(ticket, elapsed);
@@ -5812,8 +6353,12 @@ function pushCatchWindow(ticket, force) {
   ticket.revealedUntilMs = Math.max(prev, toMs);
   if (challenge) ticket.lastChallengeSentId = challenge.id;
   if (!entries.length && !challengeNew && !force) return;
+  const resume = ticketResume(ticket);
   const msg = { t: 'catch-session-window', ticketId: ticket.ticketId,
-    state: ticket.state, resume: ticketResume(ticket),
+    state: ticket.state, ticketState: ticket.state,
+    lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+    sessionTimeMs: resume.sessionTimeMs, reason: resume.reason,
+    recoverable: resume.recoverable, resume, serverNow: now(),
     window: { fromMs: prev, toMs,
       lookaheadMs: CFG.catchScheduleWindowMs,
       complete: toMs >= ticket.session.maxDurationMs,
@@ -5862,6 +6407,18 @@ function analyzeCatchSamples(ticket) {
     }
   }
   if (missingChallenges.length) flags.push('challenge-missing');
+  // gaps de tempo/seq: gap de tempo COM seq faltando é recuperável por
+  // reenvio do buffer; gap com seq contígua é pausa real (não recuperável).
+  const gaps = [];
+  for (let i = 1; i < samples.length; i++) {
+    const dtMs = samples[i].elapsedMs - samples[i - 1].elapsedMs;
+    const missingSeqs = samples[i].seq - samples[i - 1].seq - 1;
+    if (dtMs > 700 || missingSeqs > 0) {
+      gaps.push({ fromSeq: samples[i - 1].seq, toSeq: samples[i].seq,
+        fromMs: samples[i - 1].elapsedMs, toMs: samples[i].elapsedMs,
+        dtMs, missingSeqs, recoverable: missingSeqs > 0 });
+    }
+  }
   if (samples.length >= 20) {
     const intervals = [];
     for (let i = 1; i < samples.length; i++) {
@@ -5892,175 +6449,253 @@ function analyzeCatchSamples(ticket) {
     }
     if (reversals >= samples.length * 0.6) flags.push('bar-jitter');
   }
-  return { flags, missingChallenges,
+  return { flags, missingChallenges, gaps,
     samples: samples.length, lastElapsedMs: lastElapsed };
 }
+// Replay determinístico (v18.4): passo fixo de 5ms sobre a trajetória da
+// barra interpolada linearmente entre amostras aceitas — o desfecho NÃO
+// depende do FPS/amostragem do aparelho (30/45/60/90/120/variável com a
+// mesma trajetória decidem igual), só das amostras aceitas (imutáveis).
+// Física = cliente solo: spring-damper, clamp do peixe [0,04;0,96] com
+// quique -0,35, progresso/decay da sessão, centro da Maré Faminta x1,6,
+// corte/chaos/freeze/stun da agenda. Tolerância declarada: captura a
+// 98,5% (discretização tela x replay), nunca acima de 100% inventado.
 function replayCatchSession(session, samples) {
-  const out = { outcome: 'incomplete', perfect: false, progress: session.initialProgress,
-    durationMs: 0, reason: null };
+  const out = { outcome: 'incomplete', perfect: false,
+    progress: session.initialProgress, durationMs: 0, reason: null,
+    recoverable: true };
   if (!Array.isArray(samples) || samples.length < 3) {
     out.reason = 'no-progress-stream'; return out;
   }
-  if (samples[0].elapsedMs > 3000) { out.reason = 'stream-late-start'; return out; }
-  for (let i = 1; i < samples.length; i++) {
-    if (samples[i].elapsedMs - samples[i - 1].elapsedMs > 700) {
-      out.reason = 'stream-gap'; return out;
+  const sorted = [...samples].sort((a, b) => a.seq - b.seq);
+  if (sorted[0].elapsedMs > 3000) {
+    out.reason = 'stream-late-start'; out.recoverable = false; return out;
+  }
+  for (let i = 1; i < sorted.length; i++) {
+    const dtMs = sorted[i].elapsedMs - sorted[i - 1].elapsedMs;
+    if (dtMs > 700) {
+      out.reason = 'stream-gap';
+      out.gap = { fromSeq: sorted[i - 1].seq, toSeq: sorted[i].seq,
+        fromMs: sorted[i - 1].elapsedMs, toMs: sorted[i].elapsedMs, dtMs,
+        missingSeqs: sorted[i].seq - sorted[i - 1].seq - 1 };
+      // só é recuperável se há amostras faltando p/ reenviar do buffer
+      out.recoverable = out.gap.missingSeqs > 0;
+      return out;
     }
   }
-  const untilMs = Math.min(samples[samples.length - 1].elapsedMs,
+  const untilMs = Math.min(sorted[sorted.length - 1].elapsedMs,
     session.maxDurationMs + 15000);
   let fishPos = session.initialFishPos, fishVel = 0;
-  let progress = session.initialProgress, maxProgress = progress;
-  let perfect = true, stunUntil = -1;
+  let progress = session.initialProgress;
+  let perfect = true, frozenUntil = -1;
   let schedIdx = 0, sampleIdx = 0;
-  const cutsDone = new Set();
+  const effectsDone = new Set();
   const barAt = ms => {
-    while (sampleIdx < samples.length - 2 &&
-           samples[sampleIdx + 1].elapsedMs <= ms) sampleIdx++;
-    const a = samples[sampleIdx], b = samples[sampleIdx + 1];
+    while (sampleIdx < sorted.length - 2 &&
+           sorted[sampleIdx + 1].elapsedMs <= ms) sampleIdx++;
+    const a = sorted[sampleIdx], b = sorted[sampleIdx + 1];
     if (!b || ms <= a.elapsedMs) return a.barPos;
     if (ms >= b.elapsedMs) return b.barPos;
     const f = (ms - a.elapsedMs) / Math.max(1, b.elapsedMs - a.elapsedMs);
     return a.barPos + (b.barPos - a.barPos) * f;
   };
-  const stepMs = 10;
-  // v18.3.1: integra a partir da 1ª amostra (intro da fisgada não conta
-  // progresso nem movimento: peixe e barra começam centrados no minigame)
-  const startMs = Math.max(0, samples[0].elapsedMs || 0);
+  const stepMs = 5;
+  const startMs = Math.max(0, sorted[0].elapsedMs || 0);
   for (let ms = startMs; ms <= untilMs; ms += stepMs) {
     while (schedIdx < session.schedule.length - 1 &&
            session.schedule[schedIdx + 1].atMs <= ms) schedIdx++;
     const entry = session.schedule[schedIdx];
-    if (entry.cut && !cutsDone.has(schedIdx) && ms >= entry.atMs) {
-      cutsDone.add(schedIdx);
-      progress = Math.min(1, progress + 0.06);
-      fishVel = 0; stunUntil = ms + 350;
+    if (!effectsDone.has(schedIdx) && ms >= entry.atMs) {
+      effectsDone.add(schedIdx);
+      if (entry.cut) {
+        progress = Math.min(1, progress + 0.06);
+        fishVel = 0; frozenUntil = Math.max(frozenUntil, ms + 350);
+      }
+      if (entry.chaos) progress = Math.min(1, progress + 0.04);
+      if (entry.freezeMs) {
+        fishVel = 0; frozenUntil = Math.max(frozenUntil, ms + entry.freezeMs);
+      }
+      if (entry.stunMs) {
+        fishVel = 0; frozenUntil = Math.max(frozenUntil, ms + entry.stunMs);
+      }
     }
-    if (ms >= stunUntil) {
+    const springK = entry.springK || session.springK;
+    const damping = entry.damping || session.damping;
+    const maxVel = entry.maxVel || session.maxVel;
+    if (ms >= frozenUntil) {
       const dt = stepMs / 1000;
-      const acc = session.springK * (entry.target - fishPos) -
-        session.damping * fishVel;
-      fishVel = clamp(fishVel + acc * dt, -session.maxVel, session.maxVel);
-      fishPos = clamp(fishPos + fishVel * dt, 0, 1);
+      const acc = springK * (entry.target - fishPos) - damping * fishVel;
+      fishVel = clamp(fishVel + acc * dt, -maxVel, maxVel);
+      fishPos += fishVel * dt;
+      if (fishPos < 0.04) { fishPos = 0.04; fishVel *= -0.35; }
+      if (fishPos > 0.96) { fishPos = 0.96; fishVel *= -0.35; }
+    } else fishVel = 0;
+    const barPos = barAt(ms);
+    const halfW = session.barWidth / 2;
+    const inZone = Math.abs(barPos - fishPos) <= halfW;
+    if (!inZone) perfect = false;
+    if (inZone) {
+      const center = session.centerBurst > 1 &&
+        Math.abs(fishPos - barPos) <= halfW * 0.35 ? session.centerBurst : 1;
+      progress += session.progRate * center * stepMs / 1000;
+    } else {
+      progress -= session.decayRate * stepMs / 1000;
     }
-    const inZone = Math.abs(barAt(ms) - fishPos) <= session.barWidth / 2;
-    if (ms > startMs + 300 && !inZone) perfect = false;
-    progress += (inZone ? session.progRate : -session.decayRate) * stepMs / 1000;
     progress = clamp(progress, 0, 1);
-    if (progress > maxProgress) maxProgress = progress;
     out.progress = Math.round(progress * 1000) / 1000;
     out.durationMs = ms;
-    // v18.3.1: tolerância de discretização tela x replay (99,6% x 100%)
+    out.fishPos = Math.round(fishPos * 10000) / 10000;
     if (progress >= 0.985) {
-      out.outcome = 'caught'; out.perfect = perfect; return out;
+      out.outcome = 'caught'; out.perfect = perfect;
+      out.recoverable = false; return out;
     }
-    if (progress <= 0 && ms > startMs + 300 &&
-        (maxProgress > session.initialProgress + 0.01 || ms >= startMs + 2500)) {
-      out.outcome = 'escaped'; out.reason = 'progress-empty'; return out;
+    if (progress <= 0 && ms > startMs) {
+      out.outcome = 'escaped'; out.reason = 'progress-empty';
+      out.recoverable = false; return out;
     }
     if (ms >= session.maxDurationMs) {
-      out.outcome = 'escaped'; out.reason = 'max-duration'; return out;
+      out.outcome = 'escaped'; out.reason = 'max-duration';
+      out.recoverable = false; return out;
     }
   }
   out.reason = 'progress-incomplete';
   return out;
 }
 function handleCatchProgress(conn, msg) {
+  // Recuperação determinística de amostras (v18.4): TODA resposta (ack ou
+  // recusa) carrega lastSeq/nextSeq/sessionTimeMs/ticketState/reason/
+  // recoverable. Amostra aceita é IMUTÁVEL: duplicado idêntico = ack
+  // idempotente (não conta 2x); mesmo seq com outro conteúdo = conflito
+  // recusado (sem mudança retroativa); seq faltando pode ser reenviado do
+  // buffer e é inserido na ordem (gap-fill) se coerente com os vizinhos.
   const acc = getAccount(conn);
-  const fail = (code, message, ticket, extra) => conn.send({
-    t: 'catch-progress-result', ok: false, error: code, message,
-    ticketId: msg.ticketId || null,
-    state: ticket ? ticket.state : 'unknown',
-    resume: ticket ? ticketResume(ticket) : null, ...(extra || {}) });
-  if (!acc) return fail('not-authenticated',
-    'catch-progress exige conta autenticada.', null);
-  const ticket = catchTickets.get(msg.ticketId);
-  if (!ticket || ticket.accountId !== acc.id || ticket.slotId !== conn.slotId) {
+  const ticket = acc ? catchTickets.get(msg.ticketId) : null;
+  const owned = ticket && acc && ticket.accountId === acc.id &&
+    ticket.slotId === conn.slotId;
+  const respond = (ok, code, message, extra) => {
+    const resume = owned ? ticketResume(ticket) : null;
+    return conn.send({ t: 'catch-progress-result', ok,
+      ...(ok ? {} : { error: code, reason: code }),
+      message: message || undefined,
+      ticketId: msg.ticketId || null,
+      state: owned ? ticket.state : 'unknown',
+      ticketState: owned ? ticket.state : 'unknown',
+      lastSeq: resume ? resume.lastSeq : null,
+      nextSeq: resume ? resume.nextSeq : null,
+      sessionTimeMs: resume ? resume.sessionTimeMs : null,
+      recoverable: resume ? resume.recoverable : false,
+      resume, serverNow: now(), ...(extra || {}) });
+  };
+  if (!acc) return respond(false, 'not-authenticated',
+    'catch-progress exige conta autenticada.');
+  if (!owned) {
     audit('warn', 'catch-progress-bad-ticket', acc.id, conn.player.pid,
       String(msg.ticketId));
-    return fail('ticket-invalid',
-      'Ticket inexistente ou de outra conta/slot.', null);
+    return respond(false, 'ticket-invalid',
+      'Ticket inexistente ou de outra conta/slot.');
   }
   expireTicketIfDue(ticket, now());
-  if (!TICKET_ACTIVE_STATES.has(ticket.state)) {
-    return fail(ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
-      'Ticket em estado terminal (' + ticket.state + '); sem amostras novas.',
-      ticket);
+  if (TICKET_TERMINAL_STATES.has(ticket.state)) {
+    return respond(false,
+      ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
+      'Ticket em estado terminal (' + ticket.state + '); sem amostras novas.');
   }
-  if (ticket.state === 'claim_pending') {
-    return fail('claim-pending', 'Finalização em andamento.', ticket);
+  if (ticket.state === 'claim_pending' || ticket.state === 'cancel_pending') {
+    return respond(false, ticket.state.replace('_', '-'),
+      'Finalização/cancelamento em andamento.');
   }
   const session = ticket.session;
   const seq = Number(msg.seq), elapsedMs = Number(msg.elapsedMs);
   const barPos = Number(msg.barPos);
   const reject = (code, detail, extra) => {
     ticket.invalidSamples = (ticket.invalidSamples || 0) + 1;
+    metricInc('samplesRejected', code);
     ticket._auditFlags = ticket._auditFlags || {};
     if (!ticket._auditFlags[code]) {
       ticket._auditFlags[code] = 1;
       audit('warn', 'catch-progress-' + code, acc.id, conn.player.pid, detail);
     }
-    return fail(code, 'Amostra de progresso recusada: ' + detail, ticket, extra);
+    return respond(false, code, 'Amostra de progresso recusada: ' + detail, extra);
   };
   if (!Number.isInteger(seq) || seq < 0 || !Number.isFinite(elapsedMs) ||
       elapsedMs < 0 || !Number.isFinite(barPos) || barPos < 0 || barPos > 1) {
     return reject('invalid-sample', 'seq/elapsedMs/barPos inválidos');
   }
+  const elapsed = Math.round(elapsedMs);
   const samples = ticket.samples || (ticket.samples = []);
-  const last = samples[samples.length - 1];
-  if (last && seq === last.seq) {
-    return reject('seq-not-monotonic', 'amostra duplicada seq ' + seq,
-      { detailKind: 'duplicate-sample' });
+  // duplicado: idêntico = ack idempotente; divergente = conflito
+  const existingIdx = samples.findIndex(sm => sm.seq === seq);
+  if (existingIdx >= 0) {
+    const ex = samples[existingIdx];
+    if (ex.elapsedMs === elapsed && Math.abs(ex.barPos - barPos) < 1e-9) {
+      metricInc('duplicateSamples');
+      return respond(true, null, 'Amostra duplicada idêntica (idempotente).',
+        { duplicate: true, seq });
+    }
+    return reject('seq-conflict',
+      'seq ' + seq + ' já aceita com outro conteúdo (sem retroagir)',
+      { detailKind: 'duplicate-sample', seq });
   }
-  if (last && seq < last.seq) {
-    return reject('seq-not-monotonic', 'amostra fora de ordem seq ' + seq,
-      { detailKind: 'out-of-order-sample' });
+  // rate limit por ticket (token bucket: rajada de reenvio cabe, flood não)
+  const tNow = now();
+  const bucket = ticket._sampleBucket ||
+    (ticket._sampleBucket = { tokens: 200, at: tNow });
+  bucket.tokens = Math.min(200, bucket.tokens + (tNow - bucket.at) / 1000 * 40);
+  bucket.at = tNow;
+  if (bucket.tokens < 1) {
+    return reject('rate-limited', 'amostras demais; aguarde e reenvie do nextSeq',
+      { retryAfterMs: 100 });
   }
-  // v18.3.1: gap de seq é aceito (amostra perdida/recusada não pode travar
-  // a pesca inteira em loop de incompleto); o replay valida tempo/progresso.
-  if (last && seq > last.seq + 1) ticket.seqGaps = (ticket.seqGaps || 0) + 1;
-  // v18.3.1: elapsedMs igual ao anterior é aceito (relógio arredondado);
-  // recusar quebrava a sequência e gerava loop de incompleto.
-  if (last && elapsedMs < last.elapsedMs) {
+  // vizinhos p/ inserção ordenada (gap-fill) ou append
+  let insertAt = samples.length;
+  while (insertAt > 0 && samples[insertAt - 1].seq > seq) insertAt--;
+  const prev = samples[insertAt - 1] || null;
+  const next = samples[insertAt] || null;
+  const last = samples[samples.length - 1] || null;
+  if (prev && elapsed < prev.elapsedMs) {
     return reject('elapsed-not-monotonic',
-      'elapsedMs fora de ordem ' + elapsedMs,
+      'elapsedMs fora de ordem ' + elapsed, { detailKind: 'out-of-order-sample' });
+  }
+  if (next && elapsed > next.elapsedMs) {
+    return reject('elapsed-not-monotonic',
+      'elapsedMs ' + elapsed + ' passa da amostra seguinte seq ' + next.seq,
       { detailKind: 'out-of-order-sample' });
   }
-  if (elapsedMs > session.maxDurationMs + 15000) {
-    return reject('elapsed-out-of-range', 'elapsedMs ' + elapsedMs);
+  if (elapsed > session.maxDurationMs + 15000) {
+    return reject('elapsed-out-of-range', 'elapsedMs ' + elapsed);
   }
-  // relógio: amostra não pode estar no futuro do servidor (+2s de folga) nem
-  // atrasada demais (-8s: atraso de rede/reconexão dentro da folga)
-  const serverElapsed = now() - session.startedAt;
-  if (elapsedMs > serverElapsed + 2000) {
+  // relógio do servidor manda na expiração; elapsedMs é DURAÇÃO do minigame
+  // (relógio do cliente não decide nada): só não pode estar no futuro.
+  const serverElapsed = tNow - session.startedAt;
+  if (elapsed > serverElapsed + 2000) {
     return reject('elapsed-ahead-of-server',
-      `elapsedMs ${elapsedMs} > servidor ${serverElapsed}`);
+      `elapsedMs ${elapsed} > servidor ${serverElapsed}`);
   }
-  // v18.3.1: relógio das amostras é o do minigame (intro/espera não contam);
-  // atraso em relação ao servidor não é trapaça — o replay decide.
-  if (elapsedMs < serverElapsed - (session.maxDurationMs + 30000)) {
+  if (elapsed < serverElapsed - (session.maxDurationMs + 30000)) {
     return reject('elapsed-behind-server',
-      `elapsedMs ${elapsedMs} << servidor ${serverElapsed}`);
+      `elapsedMs ${elapsed} << servidor ${serverElapsed}`);
   }
-  if (last) {
-    const dtSec = (elapsedMs - last.elapsedMs) / 1000;
-    const vel = Math.abs(barPos - last.barPos) / Math.max(dtSec, 0.001);
+  for (const nb of [prev, next]) {
+    if (!nb) continue;
+    const dtSec = Math.abs(elapsed - nb.elapsedMs) / 1000;
+    const vel = Math.abs(barPos - nb.barPos) / Math.max(dtSec, 0.001);
     if (vel > 3.5 + 0.08 / Math.max(dtSec, 0.001)) {
       return reject('bar-velocity', `velocidade da barra ${vel.toFixed(2)}/s`);
     }
-    if (elapsedMs - last.elapsedMs > 700) {
-      // pausa/minimizar: amostra aceita, mas o replay marca stream-gap e o
-      // claim volta catch-incomplete (cancelar é a saída limpa)
-      ticket.gapDetected = true;
-      if (!ticket._gapAudited) {
-        ticket._gapAudited = true;
-        audit('warn', 'catch-progress-stream-gap', acc.id, conn.player.pid,
-          `gap ${elapsedMs - last.elapsedMs}ms em ${ticket.ticketId}`);
-      }
+  }
+  if (last && seq > last.seq + 1) {
+    ticket.seqGaps = (ticket.seqGaps || 0) + 1;
+    metricInc('seqGaps');
+  }
+  if (prev && elapsed - prev.elapsedMs > 700 && seq === prev.seq + 1) {
+    ticket.gapDetected = true;
+    if (!ticket._gapAudited) {
+      ticket._gapAudited = true;
+      audit('warn', 'catch-progress-stream-gap', acc.id, conn.player.pid,
+        `gap ${elapsed - prev.elapsedMs}ms em ${ticket.ticketId}`);
     }
   }
-  // desafio dinâmico: eco válido é registrado; id desconhecido recusa a
-  // amostra; eco atrasado é registrado mas não salva o checkpoint
+  // desafio dinâmico: eco válido registrado; id desconhecido recusa
   let challengeId = null;
   if (msg.challengeId !== undefined && msg.challengeId !== null &&
       msg.challengeId !== '') {
@@ -6073,27 +6708,40 @@ function handleCatchProgress(conn, msg) {
     ticket.challengeEchoes = ticket.challengeEchoes || {};
     if (!ticket.challengeEchoes[challengeId]) {
       ticket.challengeEchoes[challengeId] = {
-        seq, elapsedMs: Math.round(elapsedMs), receivedAt: now(),
-        late: elapsedMs > cp.echoByElapsedMs + 1500 };
+        seq, elapsedMs: elapsed, receivedAt: tNow,
+        late: elapsed > cp.echoByElapsedMs + 1500 };
     }
   }
   if (samples.length >= 2000) return reject('too-many-samples', 'teto de amostras');
-  samples.push({ seq, elapsedMs: Math.round(elapsedMs), barPos,
-    receivedAt: now(), challengeId });
-  ticket.lastProgressAt = now();
+  bucket.tokens -= 1;
+  samples.splice(insertAt, 0, { seq, elapsedMs: elapsed, barPos,
+    receivedAt: tNow, challengeId });
+  ticket.lastProgressAt = tNow;
   ticket.disconnectedAt = null;
-  if (ticket.state === 'created' || ticket.state === 'incomplete') {
-    setTicketState(ticket, 'streaming', 'progress');
+  metricInc('samplesAccepted');
+  if (ticket.state === 'created') {
+    setTicketState(ticket, 'session_started', 'first-sample');
+    setTicketState(ticket, 'active', 'streaming');
+  } else if (ticket.state === 'incomplete' ||
+             ticket.state === 'session_started') {
+    setTicketState(ticket, 'active', 'progress-resumed');
   }
   pushCatchWindow(ticket, false);
-  // sem ack em sucesso: stream de ~100ms; janela nova chega como
-  // catch-session-window quando a agenda avança
+  return respond(true, null, undefined,
+    { seq, accepted: true, gapFill: !!next });
 }
 function handleCatchTicket(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
   const fail = (code, message, extra) => conn.send({
     t: 'catch-ticket-result', opId, ok: false, error: code, message,
-    state: (extra && extra.state) || null, ...(extra || {}) });
+    state: (extra && extra.state) || null,
+    ticketState: (extra && extra.state) || null,
+    reason: code, recoverable: code === 'ticket-active',
+    lastSeq: extra && extra.activeTicket ? extra.activeTicket.lastSeq : null,
+    nextSeq: extra && extra.activeTicket ? extra.activeTicket.nextSeq : null,
+    sessionTimeMs: extra && extra.activeTicket
+      ? extra.activeTicket.sessionTimeMs : null,
+    serverNow: now(), ...(extra || {}) });
   if (!opId) return fail('invalid-op', 'catch-ticket precisa de opId válido.');
   const acc = getAccount(conn);
   if (!acc) return fail('not-authenticated', 'catch-ticket exige conta autenticada.');
@@ -6126,6 +6774,7 @@ function handleCatchTicket(conn, msg) {
         (!existing.lastProgressAt || t - existing.lastProgressAt > 30000);
       if (staleIncomplete) {
         existing.outcome = 'cancelled';
+        setTicketState(existing, 'cancel_pending', 'stale-incomplete');
         setTicketState(existing, 'cancelled', 'stale-incomplete');
         audit('warn', 'catch-ticket-stale-cancelled', acc.id, p.pid,
           existing.ticketId);
@@ -6219,26 +6868,35 @@ function handleCatchTicket(conn, msg) {
     passive: roll.passive, aurora: conn.room.aurora,
     createdAt: t, expiresAt: t + envNum('OO_TICKET_TTL_SEC', 120) * 1000,
     used: false, state: 'created', outcome: null, stateChangedAt: t,
+    stateReason: null, stateHistory: [{ from: null, to: 'created', at: t,
+      reason: null }],
+    eventId: newId('catch_', 12),
     terminalAt: null, lastProgressAt: null, disconnectedAt: null,
     revealedUntilMs: 0, lastChallengeSentId: null, challengeEchoes: {},
     challengeForgivenBeforeMs: 0, gapDetected: false };
   ticket.session = makeCatchSession(ticket.ticketId, roll, rodId, t,
-    ticket.expiresAt);
+    ticket.expiresAt, { weather: conn.room.weather, enchantId });
   ticket.samples = [];
   ticket.invalidSamples = 0;
   catchTickets.set(ticket.ticketId, ticket);
   activeTicketByAccount.set(acc.id, ticket.ticketId);
   const shape = (CAT.fishExtra[roll.fish.id] || [])[4] || 'dart';
+  metricInc('ticketsCreated');
+  const resume = ticketResume(ticket);
   const response = { t: 'catch-ticket-result', opId, ok: true,
     ticketId: ticket.ticketId, state: ticket.state,
+    ticketState: ticket.state, eventId: ticket.eventId,
+    lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+    sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: true,
     rarity: ticket.rarity, shape,
     lineBreak: ticket.lineBreak, expiresAt: ticket.expiresAt,
     session: publicCatchSession(ticket, 0),
-    resume: ticketResume(ticket),
+    resume, serverNow: now(),
     region: ticket.region, wormholeRegion: roll.wormholeRegion || undefined };
   ticket.lastChallengeSentId = response.session.challenge
     ? response.session.challenge.id : null;
   opStore(acc.id, opId, response);
+  saveStateNow('catch-ticket'); // ticket persistido: restart não cria fantasma
   conn.send(response);
 }
 function advanceContractsCatch(profile, fish, mutation, copies, regionId) {
@@ -6282,13 +6940,23 @@ function advanceQuestsCatch(profile, fish, mutation, vertigo) {
 }
 function handleCatchClaim(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
-  const fail = (code, message, ticket, extra) => conn.send({
-    t: 'catch-result', opId, ok: false, error: code, message,
-    ticketId: msg.ticketId || null,
-    state: ticket ? ticket.state : 'unknown',
-    resume: ticket ? ticketResume(ticket) : null,
-    profile: profileView(getProfile(conn)),
-    rev: getProfile(conn) ? getProfile(conn).rev : 0, ...(extra || {}) });
+  const fail = (code, message, ticket, extra) => {
+    const resume = ticket ? ticketResume(ticket) : null;
+    return conn.send({
+      t: 'catch-result', opId, ok: false, error: code, message,
+      ticketId: msg.ticketId || null,
+      state: ticket ? ticket.state : 'unknown',
+      ticketState: ticket ? ticket.state : 'unknown',
+      outcome: ticket ? ticket.outcome || null : null,
+      eventId: ticket ? ticket.eventId || null : null,
+      lastSeq: resume ? resume.lastSeq : null,
+      nextSeq: resume ? resume.nextSeq : null,
+      sessionTimeMs: resume ? resume.sessionTimeMs : null,
+      reason: code, recoverable: resume ? resume.recoverable : false,
+      resume, serverNow: now(),
+      profile: profileView(getProfile(conn)),
+      rev: getProfile(conn) ? getProfile(conn).rev : 0, ...(extra || {}) });
+  };
   if (!opId) return fail('invalid-op', 'catch-claim precisa de opId válido.', null);
   const acc = getAccount(conn);
   if (!acc) return fail('not-authenticated', 'catch-claim exige conta autenticada.', null);
@@ -6317,8 +6985,9 @@ function handleCatchClaim(conn, msg) {
       'Ticket já finalizado (' + ticket.state + '); uso único, sem 2ª recompensa.',
       ticket);
   }
-  if (ticket.state === 'claim_pending') {
-    return fail('claim-pending', 'Finalização já em andamento.', ticket);
+  if (ticket.state === 'claim_pending' || ticket.state === 'cancel_pending') {
+    return fail(ticket.state.replace('_', '-'),
+      'Finalização/cancelamento já em andamento.', ticket);
   }
   // outcome/perfect/escaped/line-break do cliente são IGNORADOS (auditoria).
   // Quem decide: replay do servidor (captura/fuga/perfect) ou o line-break
@@ -6330,26 +6999,55 @@ function handleCatchClaim(conn, msg) {
         perfect: msg.perfect }).slice(0, 80));
   }
   const session = ticket.session;
-  if (!session) {
-    audit('high', 'catch-claim-no-session', acc.id, conn.player.pid, ticket.ticketId);
-    return fail('ticket-invalid', 'Ticket sem sessão de pesca.', ticket);
+  if (!session || !SPECIES_BY_ID.get(ticket.fishId) ||
+      !ticket.mutation || !Number.isFinite(ticket.weightKg) ||
+      !Number.isFinite(ticket.maxKg)) {
+    audit('high', 'catch-claim-corrupt-ticket', acc.id, conn.player.pid,
+      ticket.ticketId);
+    return fail('ticket-invalid', 'Ticket corrompido/sem sessão.', ticket);
   }
   const serverElapsed = t - session.startedAt;
   setTicketState(ticket, 'claim_pending', 'claim');
   const incomplete = (reason, progress, extra) => {
-    // ticket NÃO é consumido: estado incomplete, resume p/ continuar o
-    // stream e finalizar de novo (retry) até expirar ou cancelar
+    // Recuperável de verdade: estado incomplete + resume p/ continuar o
+    // stream/reenviar amostras e finalizar de novo até expirar/cancelar.
     setTicketState(ticket, 'incomplete', reason);
     audit('warn', 'catch-incomplete', acc.id, conn.player.pid,
       `${reason} elapsed=${serverElapsed} min=${session.minDurationMs} progress=${progress}`);
+    const resume = ticketResume(ticket);
     return conn.send({ t: 'catch-result', opId, ok: false,
-      error: 'catch-incomplete', reason, progress,
+      error: 'catch-incomplete', reason, progress, recoverable: true,
       ticketId: ticket.ticketId, state: ticket.state,
-      resume: ticketResume(ticket),
+      ticketState: ticket.state, eventId: ticket.eventId,
+      lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+      sessionTimeMs: resume.sessionTimeMs, resume, serverNow: now(),
       message: 'Pescaria ainda não terminou no replay do servidor ' +
         '(continue o minigame, transmita catch-progress e finalize de novo; ' +
         'ou cancele com catch-cancel).',
       profile: profileView(profile), rev: profile.rev, ...(extra || {}) });
+  };
+  const rejected = (reason, progress, extra) => {
+    // Não-recuperável (gap de pausa com seq contígua, início tardio,
+    // desafio perdido sem amostras faltando): terminal DETERMINÍSTICO,
+    // sem loop de incompleto, sem recompensa/isca/durabilidade.
+    ticket.outcome = 'rejected';
+    setTicketState(ticket, 'rejected', reason);
+    audit('warn', 'catch-rejected', acc.id, conn.player.pid,
+      `${ticket.ticketId} ${reason} progress=${progress}`);
+    const resume = ticketResume(ticket);
+    const response = { t: 'catch-result', opId, ok: false,
+      error: 'catch-rejected', reason, progress, recoverable: false,
+      outcome: 'rejected', fish: null, perfect: false,
+      ticketId: ticket.ticketId, state: ticket.state,
+      ticketState: ticket.state, eventId: ticket.eventId,
+      lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+      sessionTimeMs: resume.sessionTimeMs, resume, serverNow: now(),
+      message: 'Sessão de pesca inválida (' + reason + '): ticket encerrado ' +
+        'sem recompensa. Pesque de novo.',
+      profile: profileView(profile), rev: profile.rev, ...(extra || {}) };
+    opStore(acc.id, opId, response);
+    saveStateNow('catch-rejected');
+    return conn.send(response);
   };
   let outcome, replayResult;
   if (ticket.lineBreak) {
@@ -6372,9 +7070,11 @@ function handleCatchClaim(conn, msg) {
     // sozinho por dezenas de segundos. Captura rápida demais continua
     // incompleta (anti-cheat).
     if (serverElapsed < session.minDurationMs &&
-        replayResult.outcome !== 'escaped') {
+        replayResult.outcome !== 'escaped' &&
+        replayResult.recoverable !== false) {
       return incomplete('min-duration', replayResult.progress,
-        { retryAfterMs: session.minDurationMs - serverElapsed });
+        { retryAfterMs: session.minDurationMs - serverElapsed,
+          replay: replayResult });
     }
     const analysis = analyzeCatchSamples(ticket);
     replayResult.antiCheat = analysis;
@@ -6383,17 +7083,28 @@ function handleCatchClaim(conn, msg) {
         ticket.ticketId + ' ' + analysis.flags.join(','));
     }
     if (replayResult.outcome === 'incomplete') {
+      if (replayResult.recoverable === false) {
+        return rejected(replayResult.reason, replayResult.progress,
+          { antiCheat: analysis, replay: replayResult });
+      }
       return incomplete(replayResult.reason, replayResult.progress,
-        { antiCheat: analysis });
+        { antiCheat: analysis, replay: replayResult });
     }
     if (analysis.missingChallenges.length) {
+      // recuperável só se há amostras faltando que possam trazer o eco
+      const canResend = analysis.gaps.some(g => g.missingSeqs > 0);
+      if (!canResend) {
+        return rejected('challenge-missing', replayResult.progress,
+          { antiCheat: analysis, replay: replayResult });
+      }
       return incomplete('challenge-missing', replayResult.progress,
-        { antiCheat: analysis });
+        { antiCheat: analysis, replay: replayResult });
     }
     outcome = replayResult.outcome;
   }
   ticket.outcome = outcome;
-  setTicketState(ticket, 'completed', outcome);
+  setTicketState(ticket, outcome === 'caught' ? 'caught'
+    : outcome === 'escaped' ? 'escaped' : 'line_break', outcome);
   const ench = ticket.enchantId ? CAT.enchants[ticket.enchantId] : null;
   // durabilidade cai em captura/fuga/linha arrebentada (regra do cliente)
   const durMax = 100 + ((ench && ench.durabilityAdd) || 0);
@@ -6401,14 +7112,21 @@ function handleCatchClaim(conn, msg) {
     ? durMax : profile.rodDurability[ticket.rodId];
   profile.rodDurability[ticket.rodId] = Math.max(0, durCur - 1);
   if (outcome !== 'caught' || ticket.lineBreak) {
-    // fuga consome isca; linha arrebentada por peso NÃO consome (cliente)
+    // fuga consome isca; linha arrebentada por peso NÃO consome (cliente);
+    // Momentum zera em fuga/linha arrebentada (regra do cliente).
     if (outcome === 'escaped') consumeTicketBait(profile, ticket, ench);
+    profile.momentumStacks = 0;
     profile.rev++;
     ledgerAppend(acc.id, conn.slotId, opId, 'catch-' + (ticket.lineBreak ? 'line-break' : outcome),
-      {}, { fishId: ticket.fishId });
+      {}, { fishId: ticket.fishId, eventId: ticket.eventId });
+    const resume = ticketResume(ticket);
     const response = { t: 'catch-result', opId, ok: true,
       ticketId: ticket.ticketId, state: ticket.state,
-      resume: ticketResume(ticket),
+      ticketState: ticket.state, eventId: ticket.eventId,
+      lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+      sessionTimeMs: resume.sessionTimeMs,
+      reason: replayResult.reason || null, recoverable: false,
+      resume, serverNow: now(),
       outcome: ticket.lineBreak ? 'line-break' : outcome, fish: null,
       perfect: false, replay: replayResult,
       profile: profileView(profile), rev: profile.rev };
@@ -6419,17 +7137,16 @@ function handleCatchClaim(conn, msg) {
   const sp = SPECIES_BY_ID.get(ticket.fishId);
   const mut = ticket.mutation;
   const perfect = replayResult.perfect === true; // replay, nunca o cliente
-  const weight = sp.id === 'relic_encantada' ? 21 : Math.min(ticket.weightKg, ticket.maxKg);
+  const weight = sp.id === 'relic_encantada' ? RELIC_FIXED_KG
+    : Math.round(Math.min(ticket.weightKg, ticket.maxKg) * 100) / 100;
   const dupChance = Math.min(0.75,
     (ench ? ench.dupAdd : 0) + (ticket.passive.duplicateAdd || 0));
   const copies = sp.id === 'relic_encantada' ? 1 : (Math.random() < dupChance ? 2 : 1);
   const seenUids = new Set(profile.fishBag.map(f => f.uid));
   const minted = [];
   for (let i = 0; i < copies; i++) {
-    const sizeBonus = 0.8 + (weight / Math.max(1, sp.maxKg)) * 0.7;
-    const value = sp.id === 'relic_encantada' ? Math.round(50000 * mut.mult)
-      : Math.max(4, Math.round(sp.baseValue * mut.mult * sizeBonus *
-          (ticket.passive.specialValueMult || 1) * (ticket.passive.coinMult || 1)));
+    const value = canonicalFishValue(sp, mut, weight,
+      ticket.passive.coinMult || 1, ticket.passive.specialValueMult || 1);
     const fish = { uid: newId('fish_', 8), fishId: sp.id, name: sp.name,
       rarity: sp.rarity, mutation: mut.id, mutationName: mut.name,
       weight, value, region: ticket.region,
@@ -6453,6 +7170,9 @@ function handleCatchClaim(conn, msg) {
   addXp(profile, xpGain);
   profile.stats.totalCaught += copies;
   if (perfect) profile.stats.perfectCatches++;
+  if (ench && ench.special === 'momentum' && perfect) {
+    profile.momentumStacks = Math.min(8, (profile.momentumStacks || 0) + 1);
+  }
   profile.stats.maxWeight = Math.max(profile.stats.maxWeight, weight);
   if (ticket.vertigo || sp.region === 'vertigo') profile.stats.vertigoCaught += copies;
   if (RARITY_RANK[sp.rarity] > (profile.achStats.rarestRank ?? -1)) {
@@ -6535,7 +7255,8 @@ function handleCatchClaim(conn, msg) {
   }
   profile.rev++;
   ledgerAppend(acc.id, conn.slotId, opId, 'catch', { xp: xpGain },
-    { fishId: sp.id, rarity: sp.rarity, copies, mutation: mut.id });
+    { fishId: sp.id, rarity: sp.rarity, copies, mutation: mut.id,
+      eventId: ticket.eventId, weight });
   // meta coletiva + broadcast (mesmo formato do evento catch legado)
   const room = conn.room;
   room.goal.catches += copies;
@@ -6544,18 +7265,22 @@ function handleCatchClaim(conn, msg) {
   part.n = conn.player.name || part.n; part.c += copies;
   room.goal.parts.set(conn.player.pid, part);
   room.broadcast({ t: 'event', kind: 'catch',
-    eid: 'srv-' + crypto.randomBytes(6).toString('hex'),
+    eid: ticket.eventId, eventId: ticket.eventId,
     from: conn.player.pid, fromSessionId: conn.player.sessionId,
     name: conn.player.name, serverTs: t, copies, n2: copies, fish: sp.name,
     fishId: sp.id, rarity: sp.rarity, region: sp.region,
-    mut: mut.id === 'none' ? '' : mut.name, kg: Math.round(weight * 10) / 10,
+    mut: mut.id === 'none' ? '' : mut.name, kg: weight, weight,
     value: minted[0].value, x: ticket.bobber[0], y: ticket.bobber[1],
     v: ticket.vertigo ? 1 : 0 }, conn.player.pid);
   room.broadcastGoal();
   onValidatedCatch(conn, profile, sp, mut, copies, weight, ticket);
+  const resume = ticketResume(ticket);
   const response = { t: 'catch-result', opId, ok: true, outcome: 'caught',
     ticketId: ticket.ticketId, state: ticket.state,
-    resume: ticketResume(ticket),
+    ticketState: ticket.state, eventId: ticket.eventId,
+    lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+    sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: false,
+    resume, serverNow: now(),
     fish: minted[0], fishes: minted, copies, xpGain, perfect, extras,
     replay: replayResult,
     huntUntil: profile.huntUntil, profile: profileView(profile), rev: profile.rev };
@@ -6570,11 +7295,21 @@ function handleCatchClaim(conn, msg) {
 function handleCatchCancel(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
   const acc = getAccount(conn);
-  const fail = (code, message, ticket) => conn.send({
-    t: 'catch-cancel-result', opId, ok: false, error: code, message,
-    ticketId: msg.ticketId || null,
-    state: ticket ? ticket.state : 'unknown',
-    resume: ticket ? ticketResume(ticket) : null });
+  const fail = (code, message, ticket) => {
+    const resume = ticket ? ticketResume(ticket) : null;
+    return conn.send({
+      t: 'catch-cancel-result', opId, ok: false, error: code, message,
+      ticketId: msg.ticketId || null,
+      state: ticket ? ticket.state : 'unknown',
+      ticketState: ticket ? ticket.state : 'unknown',
+      outcome: ticket ? ticket.outcome || null : null,
+      eventId: ticket ? ticket.eventId || null : null,
+      lastSeq: resume ? resume.lastSeq : null,
+      nextSeq: resume ? resume.nextSeq : null,
+      sessionTimeMs: resume ? resume.sessionTimeMs : null,
+      reason: code, recoverable: resume ? resume.recoverable : false,
+      resume, serverNow: now() });
+  };
   if (!acc) return fail('not-authenticated',
     'catch-cancel exige conta autenticada.', null);
   if (opId) {
@@ -6590,10 +7325,14 @@ function handleCatchCancel(conn, msg) {
   }
   expireTicketIfDue(ticket, now());
   if (ticket.state === 'cancelled') {
+    const resume = ticketResume(ticket);
     const result = { t: 'catch-cancel-result', opId, ok: true,
       ticketId: ticket.ticketId, state: 'cancelled',
+      ticketState: 'cancelled', eventId: ticket.eventId,
+      lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+      sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: false,
       alreadyCancelled: true, outcome: 'cancelled',
-      resume: ticketResume(ticket) };
+      resume, serverNow: now() };
     if (opId) opStore(acc.id, opId, result);
     return conn.send(result);
   }
@@ -6601,15 +7340,24 @@ function handleCatchCancel(conn, msg) {
     return fail(ticket.state === 'expired' ? 'ticket-expired' : 'ticket-used',
       'Ticket já finalizado (' + ticket.state + '); nada a cancelar.', ticket);
   }
+  if (ticket.state === 'claim_pending') {
+    return fail('claim-pending', 'Finalização em andamento; não cancela.', ticket);
+  }
   ticket.outcome = 'cancelled';
+  setTicketState(ticket, 'cancel_pending',
+    String(msg.reason || 'client-cancel').slice(0, 64));
   setTicketState(ticket, 'cancelled', 'client-cancel');
   ledgerAppend(acc.id, conn.slotId, opId, 'catch-cancelled', {},
     { ticketId: ticket.ticketId, samples: (ticket.samples || []).length });
   audit('info', 'catch-cancelled', acc.id, conn.player.pid, ticket.ticketId);
+  const resume = ticketResume(ticket);
   const result = { t: 'catch-cancel-result', opId, ok: true,
     ticketId: ticket.ticketId, state: 'cancelled',
+    ticketState: 'cancelled', eventId: ticket.eventId,
+    lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
+    sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: false,
     alreadyCancelled: false, outcome: 'cancelled',
-    resume: ticketResume(ticket) };
+    resume, serverNow: now() };
   if (opId) opStore(acc.id, opId, result);
   saveStateNow('catch-cancel');
   conn.send(result);
@@ -6621,11 +7369,19 @@ function handleCatchCancel(conn, msg) {
 function handleCatchStatus(conn, msg) {
   const opId = validOpId(msg.opId) ? msg.opId : null;
   const acc = getAccount(conn);
-  const fail = (code, message, ticket) => conn.send({
-    t: 'catch-status-result', opId, ok: false, error: code, message,
-    ticketId: msg.ticketId || null,
-    state: ticket ? ticket.state : 'unknown',
-    resume: ticket ? ticketResume(ticket) : null });
+  const fail = (code, message, ticket) => {
+    const resume = ticket ? ticketResume(ticket) : null;
+    return conn.send({
+      t: 'catch-status-result', opId, ok: false, error: code, message,
+      ticketId: msg.ticketId || null,
+      state: ticket ? ticket.state : 'unknown',
+      ticketState: ticket ? ticket.state : 'unknown',
+      lastSeq: resume ? resume.lastSeq : null,
+      nextSeq: resume ? resume.nextSeq : null,
+      sessionTimeMs: resume ? resume.sessionTimeMs : null,
+      reason: code, recoverable: resume ? resume.recoverable : false,
+      resume, serverNow: now() });
+  };
   if (!acc) return fail('not-authenticated',
     'catch-status exige conta autenticada.', null);
   let ticket = null;
@@ -6644,7 +7400,9 @@ function handleCatchStatus(conn, msg) {
     if (ticket && ticket.slotId !== conn.slotId) ticket = null;
     if (!ticket) {
       return conn.send({ t: 'catch-status-result', opId, ok: true,
-        ticketId: null, state: null, active: false, resume: null });
+        ticketId: null, state: null, ticketState: null, active: false,
+        lastSeq: null, nextSeq: null, sessionTimeMs: null, reason: null,
+        recoverable: false, resume: null, serverNow: now() });
     }
   }
   expireTicketIfDue(ticket, now());
@@ -6658,9 +7416,15 @@ function handleCatchStatus(conn, msg) {
     audit('info', 'catch-status-resume', acc.id, conn.player.pid,
       ticket.ticketId + ' state=' + ticket.state);
   }
+  // progresso determinístico do replay até aqui (resume coerente)
+  let progress = null;
+  if (ticket.session && (ticket.samples || []).length >= 3 &&
+      !ticket.lineBreak) {
+    progress = replayCatchSession(ticket.session, ticket.samples).progress;
+  }
   conn.send({ t: 'catch-status-result', opId, ok: true,
-    active: TICKET_ACTIVE_STATES.has(ticket.state),
-    ...ticketView(ticket, true) });
+    active: TICKET_ACTIVE_STATES.has(ticket.state), progress,
+    serverNow: now(), ...ticketView(ticket, true) });
 }
 function consumeTicketBait(profile, ticket, ench) {
   if (!ticket.baitId) return;
@@ -7476,6 +8240,52 @@ function handleGuild(conn, msg) {
 // válido); schema 1 (v17.2, sem envelope) migra. Se havia estado e NENHUMA
 // geração valida: economia fail-closed (econLocked) — mundo legado segue,
 // mas conta/economia não aceitam operação sobre estado perdido.
+// Tickets persistidos (v18.4): restart retoma ticket ativo válido ou o
+// encerra como expired de forma controlada — nunca fantasma silencioso
+// travando a conta nem recompensa duplicada (estado terminal persiste).
+function serializeTicket(ticket) {
+  const { _sampleBucket, _auditFlags, _gapAudited, ...rest } = ticket;
+  return JSON.parse(JSON.stringify(rest));
+}
+function restoreTicket(raw, t) {
+  if (!raw || typeof raw.ticketId !== 'string' ||
+      typeof raw.accountId !== 'string' || !raw.session ||
+      !Array.isArray(raw.session.schedule)) return false;
+  const ticket = raw;
+  ticket.state = normalizeTicketState(raw.state, raw.outcome);
+  ticket.samples = (Array.isArray(raw.samples) ? raw.samples : [])
+    .filter(sm => sm && Number.isInteger(sm.seq) &&
+      Number.isFinite(sm.elapsedMs) && Number.isFinite(sm.barPos))
+    .sort((a, b) => a.seq - b.seq).slice(0, 2000);
+  ticket.challengeEchoes = raw.challengeEchoes || {};
+  ticket.eventId = raw.eventId || newId('catch_', 12);
+  catchTickets.set(ticket.ticketId, ticket);
+  if (TICKET_ACTIVE_STATES.has(ticket.state)) {
+    if (ticket.state === 'claim_pending' ||
+        ticket.state === 'cancel_pending') {
+      // finalização interrompida pelo restart: volta p/ incomplete
+      // retomável (claim/cancel de novo decide, sem duplicar).
+      ticket.state = 'incomplete';
+      ticket.stateReason = 'restart-interrupted';
+    }
+    const due = t > ticket.expiresAt ||
+      (ticket.session && t > ticket.session.expiresAt);
+    if (due) {
+      ticket.outcome = 'expired';
+      ticket.state = 'expired';
+      ticket.stateReason = 'expired-on-restart';
+      ticket.terminalAt = t;
+      ticket.used = true;
+      metricInc('ticketsExpiredOnRestore');
+      audit('warn', 'catch-ticket-expired-on-restore', ticket.accountId,
+        ticket.pid, ticket.ticketId);
+    } else {
+      activeTicketByAccount.set(ticket.accountId, ticket.ticketId);
+      metricInc('ticketsRestored');
+    }
+  }
+  return true;
+}
 function snapshotPayloadV18() {
   const t = now();
   const cutoff = t - 180 * 86400000;
@@ -7495,6 +8305,9 @@ function snapshotPayloadV18() {
     audit: auditLog.slice(-1000),
     guilds: [...guilds.values()],
     actGlobal,
+    catchTickets: [...catchTickets.values()]
+      .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0))
+      .slice(0, 500).map(serializeTicket),
   };
 }
 function saveStateV18(reason) {
@@ -7619,6 +8432,10 @@ function applyRestoredPayload(data, savedAt) {
     actGlobal.missions = data.actGlobal.missions || null;
     actGlobal.meter = data.actGlobal.meter || null;
   }
+  for (const rawTicket of (Array.isArray(data.catchTickets)
+      ? data.catchTickets : []).slice(0, 500)) {
+    restoreTicket(rawTicket, t);
+  }
   // torneio restaurado já vencido: finaliza (pódio não duplica: scores
   // são consumidos na finalização e a janela nova começa vazia)
   ensureTournament(t);
@@ -7652,6 +8469,7 @@ function tryRestoreFile(file) {
 }
 function clearRestoredState() {
   rooms.clear(); sessionTokens.clear(); accounts.clear();
+  catchTickets.clear(); activeTicketByAccount.clear();
   accountsByPid.clear(); fingerprints.clear(); opRegistry.clear();
   guilds.clear(); ledger.length = 0; ledgerSeq = 0;
   ledgerHead = '0'.repeat(64);
@@ -8046,6 +8864,8 @@ function createServer() {
         rooms: rooms.size, players, online, reconnecting,
         connections: conns.size,
         persistence: persistenceInfo(), protocol: PROTOCOL, caps: CAPS,
+        requiredClientVersion: REQUIRED_CLIENT_VERSION, serverNow: now(),
+        metrics: JSON.parse(JSON.stringify(metrics)),
         accounts: accounts.size, guilds: guilds.size, econLocked,
         uptime: Math.floor((now() - startedAt) / 1000),
       });
@@ -8151,6 +8971,13 @@ module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORI
                    catchTickets, activeTicketByAccount, analyzeCatchSamples,
                    publicCatchSession, ticketView, sweepCatchTickets,
                    coinsCapForLevel, replayCatchSession, makeCatchSession,
+                   rodPassive, effectiveStats, fishBehavior, FISH_BEHAVIOR,
+                   canonicalWeight, canonicalFishValue, boatHullOf,
+                   boatRepairCost, metrics, TICKET_STATES,
+                   TICKET_TRANSITIONS, TICKET_TERMINAL_STATES,
+                   TICKET_ACTIVE_STATES, setTicketState, ticketResume,
+                   normalizeTicketState, serializeTicket, restoreTicket,
+                   clientVersionOk, REQUIRED_CLIENT_VERSION, defaultProfile,
                    ghostBagScheduleAt, isFilteredText, sanitizeTradeItems,
                    creatureScheduleAt, creatureSnapshot, coopMechPos, COOP_SITES, CREATURE_DEFS,
                    validateCatch, SPECIES, RARITIES, persistenceInfo, SECRET_CONDITIONS, secretCandidates,

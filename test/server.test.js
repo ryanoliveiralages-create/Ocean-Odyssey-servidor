@@ -583,7 +583,7 @@ async function main() {
     const health2 = JSON.parse((await httpGet('/')).body);
     check('health final: 1 sala, 1 jogador online, 0 reconectando, versão 18.3.1',
       health2.rooms === 1 && health2.players === 1 && health2.online === 1 &&
-      health2.reconnecting === 0 && health2.version === '18.3.1', JSON.stringify(health2));
+      health2.reconnecting === 0 && health2.version === '18.4.0', JSON.stringify(health2));
     A.destroy();
 
     // --- handshake inválido: método/caminho/upgrade/versão/chave/origem
@@ -809,7 +809,7 @@ async function main() {
     });
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT4); break; } catch (e) { await sleep(100); } }
-      const hello4 = (pid, name, extra) => ({ t: 'hello', pid, sessionId: 'sessao-' + pid.slice(-2),
+      const hello4 = (pid, name, extra) => ({ t: 'hello', protocol: 19, pid, sessionId: 'sessao-' + pid.slice(-2),
         name, room: 'sala-v16', level: 20, rod: '', boat: null, ...(extra || {}) });
       const A4 = new WsClient(); await A4.connect(PORT4);
       A4.send(hello4('jogador-a4', 'Alice', {
@@ -1113,7 +1113,7 @@ async function main() {
     try {
       for (let i = 0; i < 50; i++) { try { await httpGet('/', PORT7); break; } catch (e) { await sleep(100); } }
       const health7 = JSON.parse((await httpGet('/', PORT7)).body);
-      check('servidor v18.3.1 no health', health7.version === '18.3.1');
+      check('servidor v18.3.1 no health', health7.version === '18.4.0');
       const A7 = new WsClient(); await A7.connect(PORT7);
       const B7 = new WsClient(); await B7.connect(PORT7);
       A7.send({ t: 'hello', pid: 'jogador-a7', sessionId: 'sessao-a7', name: 'Ana', room: 'sala-criatura', level: 60, rod: '', boat: null });
@@ -1203,11 +1203,11 @@ async function main() {
     try {
       const health8 = await waitHealth(PORT8);
       check('v17.2 health: versão + persistence {enabled,restored:false,pathConfigured}',
-        health8.version === '18.3.1' && health8.persistence.enabled === true &&
+        health8.version === '18.4.0' && health8.persistence.enabled === true &&
         health8.persistence.restored === false &&
         health8.persistence.pathConfigured === true &&
         health8.persistence.lastSaveAt === null, JSON.stringify(health8.persistence));
-      const hello8 = (pid, name, extra) => ({ t: 'hello', pid,
+      const hello8 = (pid, name, extra) => ({ t: 'hello', protocol: 19, pid,
         sessionId: 'sessao-' + pid.slice(-2), name, room: 'sala-persist',
         level: 30, rod: '', boat: null, ...(extra || {}) });
       const A8 = new WsClient(); await A8.connect(PORT8);
@@ -1367,7 +1367,7 @@ async function main() {
       check('restart: health persistence.restored=true, sala restaurada',
         health8b.persistence.restored === true && health8b.rooms === 1,
         JSON.stringify(health8b.persistence));
-      const hello8b = (pid, name, extra) => ({ t: 'hello', pid,
+      const hello8b = (pid, name, extra) => ({ t: 'hello', protocol: 19, pid,
         sessionId: 'sessao-' + pid.slice(-2), name, room: 'sala-persist',
         level: 30, rod: '', boat: null, ...(extra || {}) });
       const Z8 = new WsClient(); await Z8.connect(PORT8);
@@ -1568,7 +1568,7 @@ async function main() {
         stats: { totalCaught: 3000 }, achievements: [], titles: ['novato'],
         equippedBait: 'minhoca', ...(extra || {}),
       });
-      const hello18 = (pid, name, extra) => ({ t: 'hello', protocol: 18,
+      const hello18 = (pid, name, extra) => ({ t: 'hello', protocol: 19,
         slotId: 'slot1', pid, sessionId: 'sessao-' + pid, name,
         room: 'sala-v18', level: 70, rod: 'madeira', boat: null, ...(extra || {}) });
       const sendState = (client, pid, name, x, y, seqRef, extra) => {
@@ -1681,13 +1681,13 @@ async function main() {
       try {
         const health18 = await waitHealth(PORT18);
         check('v18 health: versão 18.3.1 + protocol/caps/econLocked=false',
-          health18.version === '18.3.1' && health18.protocol === 18 &&
+          health18.version === '18.4.0' && health18.protocol === 19 &&
           health18.caps.includes('catch-ticket') && health18.econLocked === false);
 
         // --- auth + importação saneada
         const A = await makeAccount('v18-alice', 'Alice');
         check('v18.3 welcome: protocol/caps/conta automática sem perfil/act/guild null',
-          A.welcome.protocol === 18 && A.welcome.caps.includes('guilds') &&
+          A.welcome.protocol === 19 && A.welcome.caps.includes('guilds') &&
           A.welcome.caps.includes('auto-identity') &&
           A.welcome.caps.includes('profile-auto-sync') &&
           A.welcome.account.exists === true && A.welcome.account.auto === true &&
@@ -2381,14 +2381,17 @@ async function main() {
           m => m.t === 'welcome', 6000, 'relogin restart');
         check('v18 restart: perfil com mesmas moedas/rev',
           reloginWelcome.account.profile.coins === finalCoins &&
-          reloginWelcome.guild.tag === 'PDA');
+          reloginWelcome.guild.tag === 'PDA',
+          JSON.stringify({ coins: reloginWelcome.account.profile.coins, finalCoins }));
         relogin.send({ t: 'econ', opId: replayOp, kind: 'buy',
           payload: { cat: 'bait', id: 'larva', qty: 1 } });
         const replayAfterRestart = await relogin.waitFor(
           m => m.t === 'econ-result' && m.opId === replayOp, 6000, 'replay restart');
         check('v18 opId replay após restart não debita de novo',
           replayAfterRestart.replayed === true &&
-          replayAfterRestart.profile.coins === finalCoins);
+          replayAfterRestart.profile.coins === finalCoins,
+          JSON.stringify({ replayed: replayAfterRestart.replayed,
+            coins: replayAfterRestart.profile && replayAfterRestart.profile.coins, finalCoins }));
         relogin.destroy();
         await killWait(server18);
 
@@ -2472,7 +2475,7 @@ async function main() {
           }
           const results = await Promise.all(clients.map(async (c, i) => {
             const pid = 'load18-' + n + '-' + i;
-            c.send({ t: 'hello', protocol: 18, slotId: 'slot1', pid,
+            c.send({ t: 'hello', protocol: 19, slotId: 'slot1', pid,
               sessionId: 'sessao-' + pid, name: 'Load' + i, room: 'load18-' + n,
               level: 70, rod: 'madeira', boat: null });
             await c.waitFor(m => m.t === 'welcome', 10000, 'welcome load ' + pid);
@@ -2514,7 +2517,7 @@ async function main() {
         await waitHealth(PORTEXP);
         const c = new WsClient();
         await c.connect(PORTEXP, { origin: 'https://ryanoliveiralages-create.github.io' });
-        c.send({ t: 'hello', protocol: 18, slotId: 'slot1', pid: 'v18-exp',
+        c.send({ t: 'hello', protocol: 19, slotId: 'slot1', pid: 'v18-exp',
           sessionId: 'sessao-v18-exp', name: 'Exp', room: 'sala-exp',
           level: 70, rod: 'madeira', boat: null });
         await c.waitFor(m => m.t === 'welcome', 6000, 'welcome exp');
@@ -2567,7 +2570,7 @@ async function main() {
       let clientSeq181 = 0;
       const join181 = async (port, pid, room, extra) => {
         const c = new WsClient(); await c.connect(port);
-        c.send(Object.assign({ t: 'hello', pid, room: room || 'sala181', name: pid,
+        c.send(Object.assign({ t: 'hello', protocol: 19, pid, room: room || 'sala181', name: pid,
           sessionId: pid + '-s' }, extra || {}));
         const w = await c.waitFor(m => m.t === 'welcome', 6000, 'welcome181');
         c.send({ t: 'state', seq: 1, x: 0, y: 100, vertigo: 0, rod: 'madeira' });
@@ -2688,7 +2691,7 @@ async function main() {
         await waitHealth(18751);
         const h181 = JSON.parse((await httpGet('/', 18751)).body);
         check('v18.1 health: versão 18.3.1 + caps novas',
-          h181.version === '18.3.1' && h181.protocol === 18 &&
+          h181.version === '18.4.0' && h181.protocol === 19 &&
           h181.caps.includes('profile-native') && h181.caps.includes('catch-session') &&
           h181.caps.includes('external-restore') &&
           h181.caps.includes('single-instance-lock'));
@@ -2895,7 +2898,7 @@ async function main() {
         fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 1,
           elapsedMs: 90, barPos: 0.1 });
         const seqRes = await fisher.client.waitFor(
-          m => m.t === 'catch-progress-result' && m.error === 'seq-not-monotonic',
+          m => m.t === 'catch-progress-result' && m.error === 'seq-conflict',
           6000, 'seq nao monotono');
         // amostra recusada NÃO consome seq: o esperado continua 2 (seq-gap)
         fisher.client.send({ t: 'catch-progress', ticketId: tkTp.ticketId, seq: 4,
@@ -2914,7 +2917,7 @@ async function main() {
           6000, 'elapsed futuro');
         check('v18.1.1 stream inválido: velocidade/barPos/duplicado/gap/relógio recusados c/ state+resume',
           tpRes.ok === false && bpRes.ok === false && seqRes.ok === false &&
-          gapRes.ok === false && gapRes.state === 'streaming' &&
+          gapRes.ok === false && gapRes.state === 'active' &&
           gapRes.resume && gapRes.resume.nextSeq === 2 &&
           clockRes.ok === false);
         tkTp._st = { t0: Date.now() - 100, seq: 1, fishPos: 0.5, fishVel: 0,
@@ -2940,7 +2943,7 @@ async function main() {
         check('v18.1 coordenada declarada falsa: false-position',
           tkFalse.ok === false && tkFalse.error === 'false-position');
         const noPres = new WsClient(); await noPres.connect(18751);
-        noPres.send({ t: 'hello', pid: 'v181-nopres', room: 'sala181',
+        noPres.send({ t: 'hello', protocol: 19, pid: 'v181-nopres', room: 'sala181',
           name: 'nopres', sessionId: 'v181-nopres-s' });
         await noPres.waitFor(m => m.t === 'welcome', 6000, 'welcome nopres');
         noPres.send({ t: 'auth-register', opId: op181() });
@@ -3334,7 +3337,7 @@ async function main() {
       const env11 = extra => Object.assign({
         OO_STATE_FILE: state11, OO_CATCH_SESSION_RATE_MULT: '6',
         OO_AUTH_REGISTER_PER_HOUR: '1000', OO_AUTH_HELLO_PER_HOUR: '1000',
-        OO_TICKET_PER_MINUTE: '500', OO_ECON_PER_MINUTE: '2000',
+        OO_TICKET_PER_MINUTE: '5000', OO_ECON_PER_MINUTE: '2000',
         OO_CATCH_MIN_INTERVAL_MS: '0', OO_CATCH_MAX_PER_MINUTE: '500',
         OO_LINEBREAK_MIN_MS: '800',
       }, extra || {});
@@ -3348,8 +3351,8 @@ async function main() {
       }, over || {});
       const join11 = async (port, pid, extra) => {
         const c = new WsClient(); await c.connect(port);
-        c.send(Object.assign({ t: 'hello', pid, room: 'sala1811', name: pid,
-          sessionId: pid + '-s', protocol: 18, slotId: 'slot1' }, extra || {}));
+        c.send(Object.assign({ t: 'hello', protocol: 19, pid, room: 'sala1811', name: pid,
+          sessionId: pid + '-s', protocol: 19, slotId: 'slot1' }, extra || {}));
         const w = await c.waitFor(m => m.t === 'welcome', 6000, 'welcome1811');
         c.send({ t: 'state', seq: 1, x: 0, y: 100, vertigo: 0, rod: 'madeira' });
         await sleep(60);
@@ -3506,7 +3509,7 @@ async function main() {
       try {
         const h11 = await waitHealth(PORT11);
         check('v18.1.1 health: versão 18.3.1 + caps novas',
-          h11.version === '18.3.1' &&
+          h11.version === '18.4.0' &&
           h11.caps.includes('migration-classes') &&
           h11.caps.includes('profile-revalidate') &&
           h11.caps.includes('catch-cancel') &&
@@ -3713,10 +3716,10 @@ async function main() {
         const windowsSeen = fisher11.client.messages
           .filter(m => m.t === 'catch-session-window' &&
             m.ticketId === cNormal.ticket.ticketId).length;
-        check('v18.1.1 pesca 1: normal created->completed c/ janela+desafio',
+        check('v18.1.1 pesca 1: normal created->caught c/ janela+desafio',
           cNormal.ticket.state === 'created' && cNormal.claim.ok &&
           cNormal.claim.outcome === 'caught' &&
-          cNormal.claim.state === 'completed' &&
+          cNormal.claim.state === 'caught' &&
           !!cNormal.ticket.session.challenge &&
           cNormal.ticket.session.scheduleWindow.toMs === 3500,
           JSON.stringify({ windowsSeen, claim: cNormal.claim.outcome,
@@ -3763,18 +3766,18 @@ async function main() {
           escClaim = await claim11(fisher11, tkEsc.ticketId);
         }
         check('v18.1.1 pesca 3: fuga (outcome do cliente ignorado)',
-          escClaim.ok && escClaim.state === 'completed' &&
+          escClaim.ok && ['escaped','line_break'].includes(escClaim.state) &&
           (escClaim.outcome === 'escaped' || escClaim.outcome === 'line-break') &&
           !escClaim.fish);
 
         // pesca 4: line-break imediato sem stream (correção)
         let lbTicket = null;
-        for (let i = 0; i < 180 && !lbTicket; i++) {
+        for (let i = 0; i < 1500 && !lbTicket; i++) {
           const tk = await ticket11(nat11, { rodId: 'improvisada',
             baitId: '' });
           if (!tk.ok) break;
           if (tk.lineBreak) lbTicket = tk;
-          else { await cancel11(nat11, tk.ticketId); await sleep(40); }
+          else { await cancel11(nat11, tk.ticketId); await sleep(35); }
         }
         let lbEarly = null, lbClaim = null;
         if (lbTicket) {
@@ -3789,7 +3792,7 @@ async function main() {
           lbEarly.error === 'catch-incomplete' &&
           lbEarly.state === 'incomplete' &&
           lbClaim.ok && lbClaim.outcome === 'line-break' &&
-          lbClaim.state === 'completed' && !lbClaim.fish,
+          lbClaim.state === 'line_break' && !lbClaim.fish,
           JSON.stringify({ lb: !!lbTicket, early: lbEarly, claim: lbClaim }));
 
         // pesca 5: claim cedo -> incomplete c/ resume -> retry captura
@@ -3812,7 +3815,7 @@ async function main() {
         check('v18.1.1 pesca 5: early claim incomplete+resume, retry finaliza',
           earlyClaim.ok === false && earlyClaim.error === 'catch-incomplete' &&
           earlyClaim.state === 'incomplete' && !!earlyClaim.resume &&
-          earlyRetry.ok && earlyRetry.state === 'completed');
+          earlyRetry.ok && ['caught','line_break'].includes(earlyRetry.state));
 
         // pesca 6: simultâneo recusado c/ ticket ativo
         const tkSim = await ticket11(fisher11);
@@ -3837,7 +3840,7 @@ async function main() {
         const stSim = await status11(fisher11, tkSim.ticketId);
         check('v18.3.1 pesca 7: seq-gap aceito, duplicado recusado, status resume nextSeq',
           dup11.ok === false &&
-          stSim.ok && stSim.state === 'streaming' &&
+          stSim.ok && stSim.state === 'active' &&
           stSim.resume.nextSeq === 6 && stSim.resume.samples === 1 &&
           !!stSim.session && !!stSim.session.challenge);
 
@@ -3867,7 +3870,7 @@ async function main() {
         await sleep(200);
         const stDelay = await status11(fisher11, tkDelay.ticketId);
         check('v18.1.1 pesca 9: amostras atrasadas em rajada aceitas (folga 8s)',
-          stDelay.ok && stDelay.state === 'streaming' &&
+          stDelay.ok && stDelay.state === 'active' &&
           stDelay.resume.samples === 6 && stDelay.resume.nextSeq === 6);
         await cancel11(fisher11, tkDelay.ticketId);
 
@@ -3890,15 +3893,16 @@ async function main() {
         const pauseClaim = tkPause.lineBreak
           ? await claim11(fisher11, tkPause.ticketId)
           : await claim11(fisher11, tkPause.ticketId);
-        check('v18.1.1 pesca 10: pausa longa -> catch-incomplete (stream-gap)',
+        check('v18.4 pesca 10: pausa longa -> rejected terminal (stream-gap, sem loop)',
           tkPause.lineBreak
             ? pauseClaim.ok && pauseClaim.outcome === 'line-break'
             : pauseClaim.ok === false &&
-              pauseClaim.error === 'catch-incomplete' &&
-              pauseClaim.state === 'incomplete' &&
+              pauseClaim.error === 'catch-rejected' &&
+              pauseClaim.state === 'rejected' &&
+              pauseClaim.recoverable === false &&
               pauseClaim.reason === 'stream-gap',
           JSON.stringify(pauseClaim));
-        if (!pauseClaim.ok) await cancel11(fisher11, tkPause.ticketId);
+        if (!pauseClaim.ok && pauseClaim.state !== 'rejected') await cancel11(fisher11, tkPause.ticketId);
 
         // pesca 11: reconexão retoma ticket
         const tkRec = await ticket11(fisher11);
@@ -3906,7 +3910,7 @@ async function main() {
         if (tkRec.lineBreak) {
           await sleep(900);
           recClaim = await claim11(fisher11, tkRec.ticketId);
-          recStatus = { ok: true, state: 'completed', resume: recClaim.resume };
+          recStatus = { ok: true, state: 'line_break', resume: recClaim.resume };
         } else {
           await stream11(fisher11, tkRec, { stopAfterMs: 300 });
           const seqBeforeDrop = tkRec._st.seq;
@@ -3925,7 +3929,7 @@ async function main() {
           recStatus._seqBeforeDrop = seqBeforeDrop;
         }
         check('v18.1.1 pesca 11: desconexão não cancela; status+resume+claim',
-          recStatus.ok && recClaim.ok && recClaim.state === 'completed',
+          recStatus.ok && recClaim.ok && ['caught','line_break'].includes(recClaim.state),
           JSON.stringify({ status: recStatus.state, claim: recClaim.outcome }));
 
         // pesca 12: desafio não ecoado -> incomplete challenge-missing
@@ -3938,15 +3942,15 @@ async function main() {
           await stream11(fisher11, tkNoCh, { noChallenge: true, minElapsedMs: 1300 });
           noChClaim = await claim11(fisher11, tkNoCh.ticketId);
         }
-        check('v18.1.1 pesca 12: sem eco de desafio -> challenge-missing',
+        check('v18.4 pesca 12: sem eco de desafio -> rejected challenge-missing',
           tkNoCh.lineBreak
             ? noChClaim.ok && noChClaim.outcome === 'line-break'
             : noChClaim.ok === false &&
-              noChClaim.error === 'catch-incomplete' &&
+              noChClaim.error === 'catch-rejected' &&
               noChClaim.reason === 'challenge-missing' &&
-              noChClaim.state === 'incomplete',
+              noChClaim.state === 'rejected',
           JSON.stringify(noChClaim));
-        if (!noChClaim.ok) await cancel11(fisher11, tkNoCh.ticketId);
+        if (!noChClaim.ok && noChClaim.state !== 'rejected') await cancel11(fisher11, tkNoCh.ticketId);
 
         // pesca 13: posse (outra conta não vê/cancela/claim)
         const tkOwn = await ticket11(fisher11);
@@ -3964,11 +3968,11 @@ async function main() {
         const reuseClaim = await claim11(fisher11, cReuse.ticket.ticketId);
         const reuseCancel = await cancel11(fisher11, cReuse.ticket.ticketId);
         const reuseStatus = await status11(fisher11, cReuse.ticket.ticketId);
-        check('v18.1.1 pesca 14: completed é terminal (reuso/cancel/status)',
+        check('v18.4 pesca 14: terminal é terminal (reuso/cancel/status)',
           cReuse.claim.ok && reuseClaim.ok === false &&
-          reuseClaim.state === 'completed' &&
-          reuseCancel.ok === false && reuseCancel.state === 'completed' &&
-          reuseStatus.ok && reuseStatus.state === 'completed' &&
+          reuseClaim.state === cReuse.claim.state &&
+          reuseCancel.ok === false && reuseCancel.state === cReuse.claim.state &&
+          reuseStatus.ok && reuseStatus.state === cReuse.claim.state &&
           reuseStatus.active === false);
 
         // pesca 15: anti-bot unit (intervalos regulares/rajada = flag)

@@ -166,7 +166,7 @@ async function killWait(proc) {
   });
 }
 
-const hello = (pid, name, extra) => ({ t: 'hello', protocol: 18, slotId: 'slot1',
+const hello = (pid, name, extra) => ({ t: 'hello', protocol: 19, slotId: 'slot1',
   pid, sessionId: 'sessao-' + pid, name, room: 'sala183', level: 85,
   rod: 'madeira', boat: null, ...(extra || {}) });
 function sendState(client, seqRef, x, y, vertigo, extra) {
@@ -254,7 +254,7 @@ async function main() {
   try {
     const health = await waitHealth(PORT);
     check('health 18.3.1 + caps auto-identity/profile-auto-sync',
-      health.version === '18.3.1' && health.caps.includes('auto-identity') &&
+      health.version === '18.4.0' && health.caps.includes('auto-identity') &&
       health.caps.includes('profile-auto-sync') && health.econLocked === false);
 
     // ---------- legado: hello válido dispensa stok, perfil preservado

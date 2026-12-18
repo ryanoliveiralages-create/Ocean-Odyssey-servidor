@@ -10,7 +10,9 @@
   "scripts": {
     "start": "node server.js",
     "test": "node test/server.test.js",
-    "test:v18.3": "node test/v18.3.test.js"
+    "test:v18.3": "node test/v18.3.test.js",
+    "test:v18.4": "node test/v18.4.test.js",
+    "test:all": "node test/server.test.js && node test/v18.3.test.js && node test/v18.4.test.js"
   },
-  "version": "18.3.1"
+  "version": "18.4.0"
 }

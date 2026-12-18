@@ -1,4 +1,4 @@
-# Ocean Odyssey — Servidor Multiplayer (v18.3.0)
+# Ocean Odyssey — Servidor Multiplayer (v18.4.0)
 
 Servidor **autoritativo** do mundo do Ocean Odyssey: ele é o dono do relógio,
 do clima, da Aurora Borealis, dos eventos oceânicos, do redemoinho de Vertigo,
@@ -24,6 +24,26 @@ autoritativa** (o servidor manda o roteiro do minigame, o cliente transmite
 a barra e o servidor replaya p/ decidir captura/fuga/perfect), troca
 **só** entre perfis autoritativos e **restore externo** do snapshot no
 boot + lock de instância única.
+
+Na **v18.4.0** (correção de causa-raiz, protocolo 19): **modelo matemático
+único** de pesca igual ao cliente (40 varas/15 iscas/29 encantamentos com
+todos os stats, passivas completas, movimento por família e fases da
+Serpente Anciã), **máquina de estados explícita** do ticket
+(`created/session_started/active/claim_pending/incomplete/cancel_pending/
+caught/escaped/line_break/cancelled/expired/rejected`), **recuperação
+determinística de amostras** (ack com `lastSeq/nextSeq/sessionTimeMs/
+ticketState/reason/recoverable`, duplicado idempotente, gap-fill ordenado,
+incompleto não-recuperável vira `rejected` terminal sem loop), **peso
+canônico** único (2 casas, Relíquia 21 kg), **evento de captura com ID
+único**, **casco de barco autoritativo** (`boatHulls` no perfil, desgaste
+chuva 1/s e tempestade 5/s pelo clima/relógio do servidor, quebra
+confirmada `boat-broken`, `repair-boat` validado sem over-repair),
+**tickets persistidos** no snapshot (restart retoma ou expira controlado,
+sem fantasma), **econ atômica** (clone-swap + `expectedRev`), métricas no
+health e **compatibilidade exigindo cliente v18.4.0/protocolo 19** (hello
+antigo recebe `protocol-outdated` e fecha; legado sem `protocol` continua
+só presença). Detalhe em `NOTAS_v18.4.0.md`. **Cliente e servidor precisam
+atualizar juntos** (v18.4.0 + 18.4.0).
 
 Na **v18.3.0** (sem fricção): **identidade automática do aparelho** —
 hello sem conta cria conta interna vinculada ao `pid` (sem mostrar
