@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Teste v18.4.1 — modelo matemático único, máquina de estados, recuperação
+ * Teste v18.4.2 — modelo matemático único, máquina de estados, recuperação
  * determinística de amostras, peso canônico, casco autoritativo, tickets
  * persistidos, protocolo 19, stress e multiplayer simulado.
  * Standalone: node test/v18.4.test.js
@@ -134,10 +134,10 @@ function unitTests() {
     check('extração: FISH_BEHAVIOR idêntico (famílias)', behDiffs.length === 0, behDiffs.join(','));
   }
   check('catálogo: 218 espécies', srv.SPECIES.length === 218, srv.SPECIES.length);
-  check('versão/protocolo', srv.VERSION === '18.4.1' && srv.PROTOCOL === 19 &&
-    srv.REQUIRED_CLIENT_VERSION === '18.4.1');
-  check('clientVersionOk', srv.clientVersionOk('18.4.1') &&
-    srv.clientVersionOk('18.4.1') && srv.clientVersionOk('19.0.0') &&
+  check('versão/protocolo', srv.VERSION === '18.4.2' && srv.PROTOCOL === 19 &&
+    srv.REQUIRED_CLIENT_VERSION === '18.4.2');
+  check('clientVersionOk', srv.clientVersionOk('18.4.2') &&
+    srv.clientVersionOk('18.4.2') && srv.clientVersionOk('19.0.0') &&
     !srv.clientVersionOk('18.3.1') && !srv.clientVersionOk('lixo') &&
     srv.clientVersionOk(undefined));
 
@@ -395,7 +395,7 @@ function unitTests() {
   const gapMissing = srv.replayCatchSession(baseSess, [
     { seq: 0, elapsedMs: 0, barPos: 0.5 }, { seq: 1, elapsedMs: 100, barPos: 0.5 },
     { seq: 9, elapsedMs: 1500, barPos: 0.5 }, { seq: 10, elapsedMs: 1600, barPos: 0.5 }]);
-  check('replay v18.4.1: gap contíguo = decay conservador (sem rejeitar); gap com seq faltando = recuperável',
+  check('replay v18.4.2: gap contíguo = decay conservador (sem rejeitar); gap com seq faltando = recuperável',
     gapContig.outcome !== 'caught' && Array.isArray(gapContig.gaps) &&
     gapContig.gaps.length === 1 && gapContig.progress < 0.2 &&
     gapMissing.reason === 'stream-gap' && gapMissing.recoverable === true &&
@@ -404,7 +404,7 @@ function unitTests() {
   const late = srv.replayCatchSession(baseSess, [
     { seq: 0, elapsedMs: 5000, barPos: 0.5 }, { seq: 1, elapsedMs: 5100, barPos: 0.5 },
     { seq: 2, elapsedMs: 5200, barPos: 0.5 }]);
-  check('replay v18.4.1: início tardio = decay conservador, sem rejeitar',
+  check('replay v18.4.2: início tardio = decay conservador, sem rejeitar',
     late.outcome !== 'caught' && late.gaps.length === 1 &&
     late.gaps[0].lateStart === true, JSON.stringify(late));
   // stress replay: 300 sessões
@@ -603,7 +603,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.1',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.2',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -749,8 +749,8 @@ async function integration() {
   try {
     const h = await waitHealth(PORT);
     check('health v18.4: versão/protocolo/métricas/persistência honesta',
-      h.version === '18.4.1' && h.protocol === 19 &&
-      h.requiredClientVersion === '18.4.1' && h.metrics &&
+      h.version === '18.4.2' && h.protocol === 19 &&
+      h.requiredClientVersion === '18.4.2' && h.metrics &&
       h.persistence.mode === 'configured-file' && h.persistence.durable === true &&
       h.caps.includes('single-math-model') && h.caps.includes('boat-hull-authoritative'));
 
@@ -760,9 +760,9 @@ async function integration() {
       c.send({ t: 'hello', protocol: 18, pid: 'old-client-1', room: 'sala184', name: 'old' });
       const err = await c.waitFor(m => m.t === 'error', 4000, 'protocol-outdated');
       const code = await c.waitClose(4000);
-      check('protocol 18 recusado com erro claro (required 19/v18.4.1) e fecha',
+      check('protocol 18 recusado com erro claro (required 19/v18.4.2) e fecha',
         err.code === 'protocol-outdated' && err.requiredProtocol === 19 &&
-        err.requiredClientVersion === '18.4.1' && code === 4002,
+        err.requiredClientVersion === '18.4.2' && code === 4002,
         JSON.stringify(err) + ' code=' + code);
       c.destroy();
     }
@@ -786,7 +786,7 @@ async function integration() {
     }
     const fisher = await join(PORT, 'fisher184');
     check('welcome: versão/protocolo/sessionGen/serverNow',
-      fisher.welcome.version === '18.4.1' && fisher.welcome.protocol === 19 &&
+      fisher.welcome.version === '18.4.2' && fisher.welcome.protocol === 19 &&
       fisher.welcome.sessionGen >= 1 && typeof fisher.welcome.serverNow === 'number');
     const profBase = { coins: 20000, level: 30, xp: 0,
       ownedRods: ['improvisada', 'madeira'], equippedRod: 'madeira',
@@ -982,14 +982,14 @@ async function integration() {
       await sleep(150);
       const cl = await claim(fisher, tkGap.ticketId);
       const clAgain = await claim(fisher, tkGap.ticketId);
-      // v18.4.1: pausa contígua não rejeita mais (decay conservador);
+      // v18.4.2: pausa contígua não rejeita mais (decay conservador);
       // claim cedo volta incompleto recuperável e o cancel encerra limpo.
       rejectedOk = (cl.ok && cl.state === 'escaped') ||
         (!cl.ok && cl.error === 'catch-incomplete' &&
         cl.state === 'incomplete' && cl.recoverable === true);
       if (cl.state === 'incomplete') await cancel(fisher, tkGap.ticketId);
     }
-    check('pausa longa v18.4.1: sem stream-gap rejeitado; incompleto recuperável + cancel limpo', rejectedOk);
+    check('pausa longa v18.4.2: sem stream-gap rejeitado; incompleto recuperável + cancel limpo', rejectedOk);
     // challenge missing
     let challengeOk = false;
     for (let i = 0; i < 6 && !challengeOk; i++) {

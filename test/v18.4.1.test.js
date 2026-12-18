@@ -1,10 +1,10 @@
 'use strict';
 /*
- * Teste v18.4.1 — finalização/confirmação/sincronização da pesca online:
+ * Teste v18.4.2 — finalização/confirmação/sincronização da pesca online:
  * captura instantânea (latência medida), sem stream-gap rejeitado por
  * pausa, sem reabrir minigame, respostas duplicadas/atrasadas/antigas
  * idempotentes, recuperação determinística e regressão de barcos.
- * Standalone: node test/v18.4.1.test.js
+ * Standalone: node test/v18.4.2.test.js
  * Cliente (checagens estáticas): OO_CLIENT_HTML ou ../index.html
  */
 process.env.OO_STATE_FILE = 'off';
@@ -156,7 +156,7 @@ const TOKENS = new Map();
 async function join(port, pid, extra, room) {
   const c = new WsClient();
   await c.connect(port);
-  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.1',
+  const hello = Object.assign({ t: 'hello', protocol: 19, clientVersion: '18.4.2',
     slotId: 'slot1', pid, room: room || 'sala184', name: pid,
     sessionId: pid + '-s' }, extra || {});
   if (TOKENS.has(pid) && hello.stok === undefined) hello.stok = TOKENS.get(pid);
@@ -292,9 +292,9 @@ async function catchFlow(acct, over) {
 
 
 function unitTests() {
-  console.log('\n— v18.4.1 unit: gap/pausa/cliente —');
-  check('versão/protocolo 19', srv.VERSION === '18.4.1' && srv.PROTOCOL === 19 &&
-    srv.REQUIRED_CLIENT_VERSION === '18.4.1');
+  console.log('\n— v18.4.2 unit: gap/pausa/cliente —');
+  check('versão/protocolo 19', srv.VERSION === '18.4.2' && srv.PROTOCOL === 19 &&
+    srv.REQUIRED_CLIENT_VERSION === '18.4.2');
   const sess = srv.makeCatchSession('t-1841',
     { fish: { id: 'fish_3', rarity: 'Comum' } }, 'madeira',
     Date.now(), Date.now() + 120000, {});
@@ -319,7 +319,7 @@ function unitTests() {
   // cliente estático
   const candidates = [process.env.OO_CLIENT_HTML,
     path.join(__dirname, '..', 'index.html'),
-    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.1.html')]
+    path.join(os.homedir(), 'workspace/your_files/Ocean_Odyssey_v18.4.2.html')]
     .filter(Boolean);
   const file = candidates.find(f => fs.existsSync(f));
   if (!file) { skip('checagens do cliente', 'HTML não encontrado'); return; }
@@ -338,8 +338,8 @@ function unitTests() {
   check('cliente: pré-stream 50ms + relógio sem salto na retomada',
     cli.includes('pré-stream a 50ms') &&
     cli.includes('o relógio das amostras NUNCA salta'));
-  check('cliente: versão 18.4.1 + protocolo 19',
-    cli.includes('Ocean Odyssey v18.4.1') && cli.includes('protocol: 19'));
+  check('cliente: versão 18.4.2 + protocolo 19',
+    cli.includes('Ocean Odyssey v18.4.2') && cli.includes('protocol: 19'));
 }
 
 async function timedClaim(acct, ticketId, over) {
@@ -371,7 +371,7 @@ async function integration() {
   const proc = spawnSrv(PORT, env);
   try {
     const h = await waitHealth(PORT);
-    check('health 18.4.1/protocolo 19/caps instant', h.version === '18.4.1' &&
+    check('health 18.4.2/protocolo 19/caps instant', h.version === '18.4.2' &&
       h.protocol === 19 && h.caps.includes('catch-instant-confirm') &&
       h.caps.includes('catch-gap-conservative'));
     const fisher = await join(PORT, 'fisher1841');
@@ -385,7 +385,7 @@ async function integration() {
     check('auto-sync ok (casco preservado)', sync1.ok &&
       sync1.profile.boatHulls.jangada === 80);
 
-    console.log('\n— v18.4.1: captura normal instantânea + duplicados —');
+    console.log('\n— v18.4.2: captura normal instantânea + duplicados —');
     const before = await syncProfile(fisher);
     const one = await catchOnce(fisher);
     check('1 captura normal confirmada', !!(one.cl && one.cl.ok &&
@@ -409,7 +409,7 @@ async function integration() {
         (await syncProfile(fisher)).fishBag.length === after.fishBag.length);
     }
 
-    console.log('\n— v18.4.1: amostras perdidas/fora de ordem/gap —');
+    console.log('\n— v18.4.2: amostras perdidas/fora de ordem/gap —');
     let gapOk = false, oooOk = false, dupSampleOk = false;
     for (let i = 0; i < 8 && !(gapOk && oooOk && dupSampleOk); i++) {
       const tk = await ticket(fisher);
@@ -439,7 +439,7 @@ async function integration() {
     check('6 amostra fora de ordem recusada sem retroagir', oooOk);
     check('amostra duplicada idempotente + sessionTimeMs=confirmado (0, sem intro)', dupSampleOk);
 
-    console.log('\n— v18.4.1: pausa/minimizar, irrecuperável, rejeição —');
+    console.log('\n— v18.4.2: pausa/minimizar, irrecuperável, rejeição —');
     let pauseOk = false;
     for (let i = 0; i < 8 && !pauseOk; i++) {
       const tk = await ticket(fisher);
@@ -474,7 +474,7 @@ async function integration() {
       rejOk && profAfterRej.coins === coinsBeforeRej &&
       profAfterRej.fishBag.length === bagBeforeRej);
 
-    console.log('\n— v18.4.1: reconexão durante/depois + dois clientes —');
+    console.log('\n— v18.4.2: reconexão durante/depois + dois clientes —');
     let recOk = false;
     for (let i = 0; i < 8 && !recOk; i++) {
       const tk = await ticket(fisher);
@@ -511,7 +511,7 @@ async function integration() {
       JSON.stringify({ a: a.cl && a.cl.state, b: b.cl && b.cl.state }));
     other.client.destroy();
 
-    console.log('\n— v18.4.1: consecutivas/prolongada/latência —');
+    console.log('\n— v18.4.2: consecutivas/prolongada/latência —');
     let consec = 0;
     const t0 = Date.now();
     for (let i = 0; i < 12; i++) {
@@ -542,7 +542,7 @@ async function integration() {
     check('confirmação instantânea: média <250ms e p95 <1000ms (local)',
       avg < 250 && p95 < 1000, 'avg=' + avg.toFixed(1) + ' p95=' + p95);
 
-    console.log('\n— v18.4.1: regressão barcos/preservados —');
+    console.log('\n— v18.4.2: regressão barcos/preservados —');
     const rep = await econ(fisher, 'repair-boat', { boatId: 'jangada', points: 5 });
     check('barco/casco/reparo intactos', rep.ok && rep.result.hullAfter === 85,
       JSON.stringify(rep.result));
@@ -554,7 +554,7 @@ async function integration() {
 
 (async () => {
   const watchdog = setTimeout(() => {
-    console.error('WATCHDOG: teste v18.4.1 travou');
+    console.error('WATCHDOG: teste v18.4.2 travou');
     process.exit(2);
   }, 240000);
   try {

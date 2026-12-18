@@ -1,6 +1,6 @@
 'use strict';
 /*
- * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.1)
+ * Ocean Odyssey — servidor autoritativo multiplayer (v18.4.2)
  * Node.js >= 18, SOMENTE biblioteca padrão (http, crypto). Zero dependências.
  *
  * O servidor é a autoridade do MUNDO de cada sala: relógio (tod), clima,
@@ -26,8 +26,8 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const VERSION = '18.4.1';
-const REQUIRED_CLIENT_VERSION = '18.4.1';
+const VERSION = '18.4.2';
+const REQUIRED_CLIENT_VERSION = '18.4.2';
 
 // ------------------------------------------------------------------ config
 function envNum(name, def) {
@@ -2859,7 +2859,7 @@ const CAPS = ['auth', 'profile-import', 'econ', 'catch-ticket', 'trade-authorita
   'migration-classes', 'migration-quarantine', 'profile-revalidate',
   'catch-ticket-states', 'catch-cancel', 'catch-status',
   'catch-schedule-window', 'catch-challenge',
-  'catch-instant-confirm', 'catch-gap-conservative', 'competitive-eligibility',
+  'catch-instant-confirm', 'catch-gap-conservative', 'catch-visual-preview', 'competitive-eligibility',
   // v18.3: identidade automática do aparelho (sem códigos) + sync sem fricção
   'auto-identity', 'profile-auto-sync',
   // v18.4: modelo matemático único, máquina de estados, casco autoritativo,
@@ -6346,6 +6346,22 @@ function publicCatchSession(ticket, elapsedMs) {
     serverNow: now(),
   };
 }
+// v18.4.2: preview VISUAL da captura sorteada (espécie/mutação/peso
+// canônico). Vai no ticket p/ o cliente mostrar o peixe no instante em
+// que vence o minigame, sem esperar o ack. NÃO é recompensa: inventário,
+// XP, moedas, cópias e desfecho continuam decididos só no catch-claim
+// (replay); cliente não ganha nada com o preview além da apresentação.
+function catchPreview(ticket) {
+  if (!ticket || !ticket.fishId) return null;
+  const sp = SPECIES_BY_ID.get(ticket.fishId);
+  if (!sp) return null;
+  const mut = ticket.mutation || {};
+  const weightKg = sp.id === 'relic_encantada' ? RELIC_FIXED_KG
+    : Math.round(Math.min(ticket.weightKg, ticket.maxKg) * 100) / 100;
+  return { fishId: sp.id, name: sp.name, rarity: sp.rarity,
+    shape: (CAT.fishExtra[sp.id] || [])[4] || 'dart',
+    mutation: mut.id || 'none', weightKg };
+}
 function ticketView(ticket, includeSession) {
   const elapsed = ticket.session
     ? Math.max(0, now() - ticket.session.startedAt) : 0;
@@ -6357,6 +6373,7 @@ function ticketView(ticket, includeSession) {
     lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
     sessionTimeMs: resume.sessionTimeMs, reason: resume.reason,
     recoverable: resume.recoverable, eventId: ticket.eventId || null,
+    preview: catchPreview(ticket),
     resume };
   if (includeSession && ticket.session &&
       TICKET_ACTIVE_STATES.has(ticket.state)) {
@@ -6936,6 +6953,7 @@ function handleCatchTicket(conn, msg) {
     lastSeq: resume.lastSeq, nextSeq: resume.nextSeq,
     sessionTimeMs: resume.sessionTimeMs, reason: null, recoverable: true,
     rarity: ticket.rarity, shape,
+    preview: catchPreview(ticket),
     lineBreak: ticket.lineBreak, expiresAt: ticket.expiresAt,
     session: publicCatchSession(ticket, 0),
     resume, serverNow: now(),
@@ -7334,6 +7352,12 @@ function handleCatchClaim(conn, msg) {
     v: ticket.vertigo ? 1 : 0 }, conn.player.pid);
   room.broadcastGoal();
   onValidatedCatch(conn, profile, sp, mut, copies, weight, ticket);
+  // v18.4.2: desfecho guardado no ticket p/ catch-status recuperar um
+  // ack perdido (perda de pacote/reconexão) sem perder a recompensa nem
+  // duplicar: status terminal devolve peixe/cópias/XP + perfil atual.
+  ticket.resultFish = minted[0];
+  ticket.resultCopies = copies;
+  ticket.resultXpGain = xpGain;
   const resume = ticketResume(ticket);
   const response = { t: 'catch-result', opId, ok: true, outcome: 'caught',
     ticketId: ticket.ticketId, state: ticket.state,
@@ -7485,9 +7509,17 @@ function handleCatchStatus(conn, msg) {
       !ticket.lineBreak) {
     progress = replayCatchSession(ticket.session, ticket.samples).progress;
   }
+  const terminal = TICKET_TERMINAL_STATES.has(ticket.state);
+  const profile = terminal ? getProfile(conn) : null;
   conn.send({ t: 'catch-status-result', opId, ok: true,
     active: TICKET_ACTIVE_STATES.has(ticket.state), progress,
-    serverNow: now(), ...ticketView(ticket, true) });
+    serverNow: now(), ...ticketView(ticket, true),
+    ...(terminal ? { outcome: ticket.outcome || null,
+      fish: ticket.resultFish || null,
+      copies: ticket.resultCopies || (ticket.outcome === 'caught' ? 1 : 0),
+      xpGain: ticket.resultXpGain || 0,
+      profile: profile ? profileView(profile) : null,
+      rev: profile ? profile.rev : 0 } : {}) });
 }
 function consumeTicketBait(profile, ticket, ench) {
   if (!ticket.baitId) return;
@@ -9038,7 +9070,7 @@ module.exports = { createServer, rooms, CFG, VERSION, originAllowed, ALLOWED_ORI
                    canonicalWeight, canonicalFishValue, boatHullOf,
                    boatRepairCost, metrics, TICKET_STATES,
                    TICKET_TRANSITIONS, TICKET_TERMINAL_STATES,
-                   TICKET_ACTIVE_STATES, setTicketState, ticketResume,
+                   TICKET_ACTIVE_STATES, setTicketState, ticketResume, catchPreview,
                    normalizeTicketState, serializeTicket, restoreTicket,
                    clientVersionOk, REQUIRED_CLIENT_VERSION, defaultProfile,
                    ghostBagScheduleAt, isFilteredText, sanitizeTradeItems,
